@@ -4,15 +4,16 @@
 #include "xil_io.h"
 #include "xil_cache.h"
 
-#define STM_FIFO_CONTROL   0x80020000U  // correct S_AXI control for STM
+#define STM_FIFO_CONTROL   0x80020000U  // S_AXI control for STM
 #define STM_FIFO_BASE      0x80030000U  // AXI4-FULL data
 
-#define ETM0_FIFO_CONTROL   0x80040000U  // correct S_AXI control for STM
+#define ETM0_FIFO_CONTROL   0x80040000U  // S_AXI control for STM
 #define ETM0_FIFO_BASE      0x80010000U  // AXI4-FULL data
 
 
-#define FIFO_RDFO(base) ((base) + 0x1C)   // For AXI-Lite
-#define FIFO_RDFD(base) ((base) + 0x1000) // For AXI4
+#define FIFO_RDFO(base) ((base) + 0x1C)   // Occupancy (from AXI-Lite base)
+#define FIFO_RLR(base)  ((base) + 0x24)   // Length    (from AXI-Lite base)
+#define FIFO_RDFD(base) ((base) + 0x1000) // Data      (from AXI4 base)
 
 #define WORDS_PER_PACKET 16   /* 512 bits / 32 bits */
 
@@ -28,6 +29,7 @@ void disable_caches() {
     Xil_ICacheDisable();
 }
 
+/* ---------------------------------------------------------------- */
 /* HEX PRINTING HELPERS */
 
 void putnum(u32 num)
@@ -50,8 +52,6 @@ void printhex_512(u8* packet) {
     }
 }
 
-
-
 static void decode_elements(u32 atom_elts, u32 atom_nb, char *str)
 {
     for (int i = atom_nb - 1; i >= 0; i--) {
@@ -60,6 +60,7 @@ static void decode_elements(u32 atom_elts, u32 atom_nb, char *str)
     str[atom_nb] = 0;
 }
 
+/* ---------------------------------------------------------------- */
 /* ETM DECODING */
 
 static void parse_etm_slot(u8 *slot_bytes)
@@ -86,7 +87,6 @@ static void parse_etm_slot(u8 *slot_bytes)
     atom_valid = (slot_bytes[11] >> 1) & 1;
     exc_valid = (slot_bytes[11] >> 0) & 1;
 
-    print("ETM - ");
     if (atom_valid || exc_valid) {
         print("Addr=0x");
         putnum((u32)(addr >> 32));
@@ -105,6 +105,7 @@ static void parse_etm_slot(u8 *slot_bytes)
     }
 }
 
+/* ---------------------------------------------------------------- */
 /* STM DECODING */
 
 static void parse_stm_packet(u8 *packet)
@@ -114,7 +115,6 @@ static void parse_stm_packet(u8 *packet)
         u8 *slot = &packet[s * STM_SLOT_BYTES];
         u8 valid = slot[0] & 1;
 
-        print("STM - ");
         if (valid) {
             // reconstruct payload little-endian
             payload = ((u64)(slot[0] & 0xFE)) >> 1;
@@ -129,12 +129,25 @@ static void parse_stm_packet(u8 *packet)
             putnum((u32)(payload & 0xFFFFFFFF));
             print("\n\r");
         } else {
-            print("No valid payload\n\r");
+            // print("No valid payload\n\r");
         }
     }
 }
 
 /* PACKET FROM FIFO */
+
+
+/* Read exact number of bytes from FIFO */
+static inline void read_bytes_from_fifo(uint32_t base, uint8_t *buf, uint32_t length_bytes) {
+    uint32_t words = (length_bytes + 3) / 4;
+    uint32_t *buf32 = (uint32_t*)buf;
+    print("0x");
+    for (uint32_t i = 0; i < words; i++) {
+        buf32[i] = Xil_In32(FIFO_RDFD(base));
+        putnum(buf32[i]);
+    }
+    print("\n\r");
+}
 
 static inline void read_512b_packet(uint32_t base, u8 *buf)
 {
@@ -150,37 +163,75 @@ int main()
     print("ETM/STM MicroBlaze decoder started\n\r");
 
     u8 packet[64];  // 512 bits
+    u32 etm_counter = 0;
+    u32 stm_counter = 0;
 
     while (1) {
+
+        print("--------------------\n\r");
+
         /* ETM FIFO */
-        u32 occ = Xil_In32(FIFO_RDFO(ETM0_FIFO_CONTROL));
-        if (occ >= WORDS_PER_PACKET) {
+        u32 etm_occ = Xil_In32(FIFO_RDFO(ETM0_FIFO_CONTROL));
+        while (etm_occ != 0) {
             print("ETM Occupancy:");
-            putnum(occ);
+            putnum(etm_occ);
             print("\n\r");
 
-            read_512b_packet(ETM0_FIFO_BASE, packet);
-            printhex_512(packet);
+            /* Read packet length (bytes) — valid for ONE packet */
+            u32 length_etm = Xil_In32(FIFO_RLR(ETM0_FIFO_CONTROL));
 
-            // Actual parsing of the packet
+            /* Defensive check: STM packets are fixed at 64 bytes */
+            if (length_etm != STM_PACKET_BYTES) {
+                print("ETM unexpected length: ");
+                putnum(length_etm);
+                print("\n\r");
+            } else {
+                print("ETM expected length: ");
+                putnum(length_etm);
+                print("\n\r");
+            }
+
+            read_bytes_from_fifo(ETM0_FIFO_BASE, packet, length_etm);
+
+            print("ETM - ");
             for (int s = 0; s < ETM_SLOTS_PER_PACKET; s++) {
                 parse_etm_slot(&packet[s*ETM_SLOT_BYTES]);
             }
+
+            etm_occ = Xil_In32(FIFO_RDFO(ETM0_FIFO_CONTROL));
         }
+
 
         /* STM FIFO */
-        occ = Xil_In32(FIFO_RDFO(STM_FIFO_CONTROL));
-        if (occ >= WORDS_PER_PACKET) {
+        u32 stm_occ = Xil_In32(FIFO_RDFO(STM_FIFO_CONTROL));
+        while (stm_occ != 0) {
+
             print("STM Occupancy:");
-            putnum(occ);
+            putnum(stm_occ);
             print("\n\r");
 
-            // Actual parsing of the packet
-            read_512b_packet(STM_FIFO_BASE, packet);
-            printhex_512(packet);
+            /* Read packet length (bytes) — valid for ONE packet */
+            u32 length_stm = Xil_In32(FIFO_RLR(STM_FIFO_CONTROL));
+
+            /* Defensive check: STM packets are fixed at 64 bytes */
+            if (length_stm != STM_PACKET_BYTES) {
+                print("STM unexpected length: ");
+                putnum(length_stm);
+                print("\n\r");
+            } else {
+                print("STM expected length: ");
+                putnum(length_stm);
+                print("\n\r");
+            }
+
+            read_bytes_from_fifo(STM_FIFO_BASE, packet, length_stm);
+
+            /* Decode */
             parse_stm_packet(packet);
+
+            /* Refresh occupancy */
+            stm_occ = Xil_In32(FIFO_RDFO(STM_FIFO_CONTROL));
         }
     }
-
     return 0;
 }

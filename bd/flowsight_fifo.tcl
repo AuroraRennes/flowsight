@@ -1,6 +1,6 @@
 
 ################################################################
-# This is a generated script based on design: flowsight
+# This is a generated script based on design: flowsight_fifo
 #
 # Though there are limitations about the generated script,
 # the main purpose of this utility is to make learning
@@ -41,10 +41,10 @@ if { [string first $scripts_vivado_version $current_vivado_version] == -1 } {
 ################################################################
 
 # To test this script, run the following commands from Vivado Tcl console:
-# source flowsight_script.tcl
+# source flowsight_fifo_script.tcl
 
 
-# The design that will be created by this Tcl script contains the following 
+# The design that will be created by this Tcl script contains the following
 # module references:
 # etm_decoder_axi, etm_decoder, byte_stream_demux, frame_generator, byte_stream_compactor, stm_decoder, byte_stream_compactor, stm_decoder_axi, frame_deformatter
 
@@ -63,7 +63,7 @@ if { $list_projs eq "" } {
 
 # CHANGE DESIGN NAME HERE
 variable design_name
-set design_name flowsight
+set design_name flowsight_fifo
 
 # If you do not already have an existing IP Integrator design open,
 # you can create a design using the following command:
@@ -102,7 +102,7 @@ if { ${design_name} eq "" } {
    set errMsg "Design <$design_name> already exists in your project, please set the variable <design_name> to another value."
    set nRet 1
 } elseif { [get_files -quiet ${design_name}.bd] ne "" } {
-   # USE CASES: 
+   # USE CASES:
    #    6) Current opened design, has components, but diff names, design_name exists in project.
    #    7) No opened design, design_name exists in project.
 
@@ -136,7 +136,7 @@ set bCheckIPsPassed 1
 ##################################################################
 set bCheckIPs 1
 if { $bCheckIPs == 1 } {
-   set list_check_ips "\ 
+   set list_check_ips "\
 xilinx.com:ip:zynq_ultra_ps_e:3.5\
 xilinx.com:ip:axis_data_fifo:2.0\
 xilinx.com:ip:proc_sys_reset:5.0\
@@ -173,7 +173,7 @@ xilinx.com:ip:blk_mem_gen:8.4\
 ##################################################################
 set bCheckModules 1
 if { $bCheckModules == 1 } {
-   set list_check_mods "\ 
+   set list_check_mods "\
 etm_decoder_axi\
 etm_decoder\
 byte_stream_demux\
@@ -358,7 +358,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-  
+
   # Create instance: etm_decoder_0, and set properties
   set block_name etm_decoder
   set block_cell_name etm_decoder_0
@@ -369,7 +369,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-  
+
   # Create instance: byte_stream_demux_0, and set properties
   set block_name byte_stream_demux
   set block_cell_name byte_stream_demux_0
@@ -380,7 +380,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-  
+
   # Create instance: frame_generator_0, and set properties
   set block_name frame_generator
   set block_cell_name frame_generator_0
@@ -391,7 +391,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-  
+
   # Create instance: byte_stream_compactor_etm0, and set properties
   set block_name byte_stream_compactor
   set block_cell_name byte_stream_compactor_etm0
@@ -402,7 +402,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-  
+
   # Create instance: stm_decoder_0, and set properties
   set block_name stm_decoder
   set block_cell_name stm_decoder_0
@@ -413,7 +413,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-  
+
   # Create instance: byte_stream_compactor_stm, and set properties
   set block_name byte_stream_compactor
   set block_cell_name byte_stream_compactor_stm
@@ -424,7 +424,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-  
+
   # Create instance: stm_decoder_axi_0, and set properties
   set block_name stm_decoder_axi
   set block_cell_name stm_decoder_axi_0
@@ -435,7 +435,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-  
+
   # Create instance: frame_deformatter_0, and set properties
   set block_name frame_deformatter
   set block_cell_name frame_deformatter_0
@@ -446,7 +446,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-  
+
   # Create interface connections
   connect_bd_intf_net -intf_net Conn1 [get_bd_intf_pins etm_decoder_axi_0/axi] [get_bd_intf_pins axi_etm0]
   connect_bd_intf_net -intf_net Conn2 [get_bd_intf_pins stm_decoder_axi_0/axi] [get_bd_intf_pins axi_stm]
