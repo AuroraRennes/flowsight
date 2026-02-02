@@ -39,8 +39,9 @@ LDS := $(firstword $(wildcard $(SRC_DIR)/$(MB_PROJECT)/*.ld))
 CC      := riscv64-unknown-elf-gcc
 OBJCOPY := riscv64-unknown-elf-objcopy
 OBJDUMP := riscv64-unknown-elf-objdump
-CFLAGS  := -O0 -g -DSDT  -MMD -MP  -march=rv64i_zicsr_zifencei_zba_zbb_zicbom -mabi=lp64
-LDFLAGS := -L$(BSP_LIB) -lxilstandalone -lxil -lc -lm -lgcc -specs=$(SPECS_FILE)
+# CFLAGS  := -O0 -g -DSDT -MMD -MP  -march=rv32i_zicsr_zifencei_zba_zbb_zicbom -mabi=ilp32
+CFLAGS  := -O0 -g -DSDT -MMD -MP  -march=rv64i_zicsr_zifencei_zba_zbb_zicbom -mabi=lp64 # for rv64
+LDFLAGS := -L$(BSP_LIB) -Wl,--start-group -lxilstandalone -lxil -Wl,--end-group -lc -lm -lgcc -specs=$(SPECS_FILE) -T lscript.ld
 
 # Trying with -T $(LDS), but it overwrites the main linker script...
 
@@ -59,7 +60,7 @@ $(MB_PROJECT).bin: $(MB_PROJECT).elf
 	$(RUN_OBJCPY) -O binary $< $@
 
 $(MB_PROJECT).dump: $(MB_PROJECT).elf
-	$(RUN_OBJDUMP) -d $< > $@
+	$(RUN_OBJDUMP) -D $< > $@
 
 %.o: %.c
 	$(RUN_CC) $(CFLAGS) -I$(BSP_INC) -c $< -o $@

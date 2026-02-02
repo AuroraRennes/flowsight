@@ -44,7 +44,7 @@ if { [string first $scripts_vivado_version $current_vivado_version] == -1 } {
 # source flowsight_fifo_script.tcl
 
 
-# The design that will be created by this Tcl script contains the following
+# The design that will be created by this Tcl script contains the following 
 # module references:
 # etm_decoder_axi, etm_decoder, byte_stream_demux, frame_generator, byte_stream_compactor, stm_decoder, byte_stream_compactor, stm_decoder_axi, frame_deformatter
 
@@ -102,7 +102,7 @@ if { ${design_name} eq "" } {
    set errMsg "Design <$design_name> already exists in your project, please set the variable <design_name> to another value."
    set nRet 1
 } elseif { [get_files -quiet ${design_name}.bd] ne "" } {
-   # USE CASES:
+   # USE CASES: 
    #    6) Current opened design, has components, but diff names, design_name exists in project.
    #    7) No opened design, design_name exists in project.
 
@@ -136,7 +136,7 @@ set bCheckIPsPassed 1
 ##################################################################
 set bCheckIPs 1
 if { $bCheckIPs == 1 } {
-   set list_check_ips "\
+   set list_check_ips "\ 
 xilinx.com:ip:zynq_ultra_ps_e:3.5\
 xilinx.com:ip:axis_data_fifo:2.0\
 xilinx.com:ip:proc_sys_reset:5.0\
@@ -146,6 +146,7 @@ xilinx.com:ip:mdm_riscv:1.0\
 xilinx.com:ip:axi_uartlite:2.0\
 xilinx.com:ip:ddr4:2.2\
 xilinx.com:ip:smartconnect:1.0\
+xilinx.com:ip:axis_dwidth_converter:1.1\
 xilinx.com:ip:lmb_v10:3.0\
 xilinx.com:ip:lmb_bram_if_cntlr:4.0\
 xilinx.com:ip:blk_mem_gen:8.4\
@@ -173,7 +174,7 @@ xilinx.com:ip:blk_mem_gen:8.4\
 ##################################################################
 set bCheckModules 1
 if { $bCheckModules == 1 } {
-   set list_check_mods "\
+   set list_check_mods "\ 
 etm_decoder_axi\
 etm_decoder\
 byte_stream_demux\
@@ -358,7 +359,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-
+  
   # Create instance: etm_decoder_0, and set properties
   set block_name etm_decoder
   set block_cell_name etm_decoder_0
@@ -369,7 +370,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-
+  
   # Create instance: byte_stream_demux_0, and set properties
   set block_name byte_stream_demux
   set block_cell_name byte_stream_demux_0
@@ -380,7 +381,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-
+  
   # Create instance: frame_generator_0, and set properties
   set block_name frame_generator
   set block_cell_name frame_generator_0
@@ -391,7 +392,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-
+  
   # Create instance: byte_stream_compactor_etm0, and set properties
   set block_name byte_stream_compactor
   set block_cell_name byte_stream_compactor_etm0
@@ -402,7 +403,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-
+  
   # Create instance: stm_decoder_0, and set properties
   set block_name stm_decoder
   set block_cell_name stm_decoder_0
@@ -413,7 +414,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-
+  
   # Create instance: byte_stream_compactor_stm, and set properties
   set block_name byte_stream_compactor
   set block_cell_name byte_stream_compactor_stm
@@ -424,7 +425,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-
+  
   # Create instance: stm_decoder_axi_0, and set properties
   set block_name stm_decoder_axi
   set block_cell_name stm_decoder_axi_0
@@ -435,7 +436,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-
+  
   # Create instance: frame_deformatter_0, and set properties
   set block_name frame_deformatter
   set block_cell_name frame_deformatter_0
@@ -446,7 +447,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
      return 1
    }
-
+  
   # Create interface connections
   connect_bd_intf_net -intf_net Conn1 [get_bd_intf_pins etm_decoder_axi_0/axi] [get_bd_intf_pins axi_etm0]
   connect_bd_intf_net -intf_net Conn2 [get_bd_intf_pins stm_decoder_axi_0/axi] [get_bd_intf_pins axi_stm]
@@ -1756,30 +1757,41 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   # Create instance: axi_fifo_mm_etm0, and set properties
   set axi_fifo_mm_etm0 [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_fifo_mm_s:4.3 axi_fifo_mm_etm0 ]
   set_property -dict [list \
-    CONFIG.C_AXIS_TUSER_WIDTH {64} \
-    CONFIG.C_DATA_INTERFACE_TYPE {1} \
-    CONFIG.C_S_AXI4_DATA_WIDTH {512} \
+    CONFIG.C_AXIS_TUSER_WIDTH {4} \
+    CONFIG.C_DATA_INTERFACE_TYPE {0} \
+    CONFIG.C_RX_FIFO_DEPTH {2048} \
+    CONFIG.C_RX_FIFO_PE_THRESHOLD {5} \
+    CONFIG.C_RX_FIFO_PF_THRESHOLD {1900} \
+    CONFIG.C_S_AXI4_DATA_WIDTH {32} \
+    CONFIG.C_USE_TX_CTRL {0} \
+    CONFIG.C_USE_TX_DATA {0} \
   ] $axi_fifo_mm_etm0
 
 
-  # Create instance: axi_fifo_mm_s_0, and set properties
-  set axi_fifo_mm_s_0 [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_fifo_mm_s:4.3 axi_fifo_mm_s_0 ]
+  # Create instance: axi_fifo_mm_stm, and set properties
+  set axi_fifo_mm_stm [ create_bd_cell -type ip -vlnv xilinx.com:ip:axi_fifo_mm_s:4.3 axi_fifo_mm_stm ]
   set_property -dict [list \
-    CONFIG.C_AXIS_TUSER_WIDTH {64} \
-    CONFIG.C_DATA_INTERFACE_TYPE {1} \
-    CONFIG.C_S_AXI4_DATA_WIDTH {512} \
-  ] $axi_fifo_mm_s_0
+    CONFIG.C_AXIS_TUSER_WIDTH {4} \
+    CONFIG.C_DATA_INTERFACE_TYPE {0} \
+    CONFIG.C_RX_FIFO_DEPTH {2048} \
+    CONFIG.C_RX_FIFO_PE_THRESHOLD {5} \
+    CONFIG.C_RX_FIFO_PF_THRESHOLD {1900} \
+    CONFIG.C_S_AXI4_DATA_WIDTH {32} \
+    CONFIG.C_USE_RX_DATA {1} \
+    CONFIG.C_USE_TX_CTRL {0} \
+    CONFIG.C_USE_TX_DATA {0} \
+  ] $axi_fifo_mm_stm
 
 
   # Create instance: microblaze_riscv_0, and set properties
   set microblaze_riscv_0 [ create_bd_cell -type ip -vlnv xilinx.com:ip:microblaze_riscv:1.0 microblaze_riscv_0 ]
   set_property -dict [list \
     CONFIG.C_DATA_SIZE {64} \
-    CONFIG.C_DCACHE_BYTE_SIZE {8192} \
+    CONFIG.C_DCACHE_BYTE_SIZE {16384} \
     CONFIG.C_DEBUG_ENABLED {1} \
     CONFIG.C_D_AXI {1} \
     CONFIG.C_D_LMB {1} \
-    CONFIG.C_ICACHE_BYTE_SIZE {8192} \
+    CONFIG.C_ICACHE_BYTE_SIZE {16384} \
     CONFIG.C_I_LMB {1} \
     CONFIG.C_LMB_DATA_SIZE {64} \
     CONFIG.C_USE_DCACHE {1} \
@@ -1847,16 +1859,32 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   ] $axi_smc_ddr
 
 
+  # Create instance: axis_dwidth_converter_etm0, and set properties
+  set axis_dwidth_converter_etm0 [ create_bd_cell -type ip -vlnv xilinx.com:ip:axis_dwidth_converter:1.1 axis_dwidth_converter_etm0 ]
+  set_property -dict [list \
+    CONFIG.M_TDATA_NUM_BYTES {4} \
+    CONFIG.S_TDATA_NUM_BYTES {64} \
+  ] $axis_dwidth_converter_etm0
+
+
+  # Create instance: axis_dwidth_converter_stm, and set properties
+  set axis_dwidth_converter_stm [ create_bd_cell -type ip -vlnv xilinx.com:ip:axis_dwidth_converter:1.1 axis_dwidth_converter_stm ]
+  set_property -dict [list \
+    CONFIG.M_TDATA_NUM_BYTES {4} \
+    CONFIG.S_TDATA_NUM_BYTES {64} \
+  ] $axis_dwidth_converter_stm
+
+
   # Create interface connections
   connect_bd_intf_net -intf_net axi_smc_ddr_M00_AXI [get_bd_intf_pins axi_smc_ddr/M00_AXI] [get_bd_intf_pins pl_ddr4_sodimm/C0_DDR4_S_AXI]
   connect_bd_intf_net -intf_net axi_smc_peripheral_M00_AXI [get_bd_intf_pins axi_smc_peripheral/M00_AXI] [get_bd_intf_pins axi_uartlite_mb/S_AXI]
   connect_bd_intf_net -intf_net axi_smc_peripheral_M01_AXI [get_bd_intf_pins axi_smc_peripheral/M01_AXI] [get_bd_intf_pins axi_fifo_mm_etm0/S_AXI]
-  connect_bd_intf_net -intf_net axi_smc_peripheral_M02_AXI [get_bd_intf_pins axi_smc_peripheral/M02_AXI] [get_bd_intf_pins axi_fifo_mm_etm0/S_AXI_FULL]
-  connect_bd_intf_net -intf_net axi_smc_peripheral_M03_AXI [get_bd_intf_pins axi_smc_peripheral/M03_AXI] [get_bd_intf_pins axi_fifo_mm_s_0/S_AXI]
-  connect_bd_intf_net -intf_net axi_smc_peripheral_M04_AXI [get_bd_intf_pins axi_smc_peripheral/M04_AXI] [get_bd_intf_pins axi_fifo_mm_s_0/S_AXI_FULL]
+  connect_bd_intf_net -intf_net axi_smc_peripheral_M03_AXI [get_bd_intf_pins axi_smc_peripheral/M03_AXI] [get_bd_intf_pins axi_fifo_mm_stm/S_AXI]
   connect_bd_intf_net -intf_net axi_uartlite_mb_uart_mb [get_bd_intf_ports uart_mb] [get_bd_intf_pins axi_uartlite_mb/UART]
-  connect_bd_intf_net -intf_net axis_data_fifo_etm0_M_AXIS [get_bd_intf_pins axis_data_fifo_etm0/M_AXIS] [get_bd_intf_pins axi_fifo_mm_etm0/AXI_STR_RXD]
-  connect_bd_intf_net -intf_net axis_data_fifo_stm_M_AXIS [get_bd_intf_pins axis_data_fifo_stm/M_AXIS] [get_bd_intf_pins axi_fifo_mm_s_0/AXI_STR_RXD]
+  connect_bd_intf_net -intf_net axis_data_fifo_etm0_M_AXIS [get_bd_intf_pins axis_data_fifo_etm0/M_AXIS] [get_bd_intf_pins axis_dwidth_converter_etm0/S_AXIS]
+  connect_bd_intf_net -intf_net axis_data_fifo_stm_M_AXIS [get_bd_intf_pins axis_data_fifo_stm/M_AXIS] [get_bd_intf_pins axis_dwidth_converter_stm/S_AXIS]
+  connect_bd_intf_net -intf_net axis_dwidth_converter_etm0_M_AXIS [get_bd_intf_pins axis_dwidth_converter_etm0/M_AXIS] [get_bd_intf_pins axi_fifo_mm_etm0/AXI_STR_RXD]
+  connect_bd_intf_net -intf_net axis_dwidth_converter_stm_M_AXIS [get_bd_intf_pins axis_dwidth_converter_stm/M_AXIS] [get_bd_intf_pins axi_fifo_mm_stm/AXI_STR_RXD]
   connect_bd_intf_net -intf_net clk_300mhz [get_bd_intf_ports clk_300mhz] [get_bd_intf_pins pl_ddr4_sodimm/C0_SYS_CLK]
   connect_bd_intf_net -intf_net coresight_decoder_axi_etm0 [get_bd_intf_pins coresight_decoder/axi_etm0] [get_bd_intf_pins axis_data_fifo_etm0/S_AXIS]
   connect_bd_intf_net -intf_net coresight_decoder_axi_stm [get_bd_intf_pins axis_data_fifo_stm/S_AXIS] [get_bd_intf_pins coresight_decoder/axi_stm]
@@ -1872,9 +1900,11 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   # Create port connections
   connect_bd_net -net axi_reset_250M_peripheral_aresetn  [get_bd_pins axi_reset_250M/peripheral_aresetn] \
   [get_bd_pins axi_fifo_mm_etm0/s_axi_aresetn] \
-  [get_bd_pins axi_fifo_mm_s_0/s_axi_aresetn] \
+  [get_bd_pins axi_fifo_mm_stm/s_axi_aresetn] \
   [get_bd_pins axi_uartlite_mb/s_axi_aresetn] \
-  [get_bd_pins axi_smc_peripheral/aresetn]
+  [get_bd_pins axi_smc_peripheral/aresetn] \
+  [get_bd_pins axis_dwidth_converter_etm0/aresetn] \
+  [get_bd_pins axis_dwidth_converter_stm/aresetn]
   connect_bd_net -net axi_uartlite_mb_interrupt  [get_bd_pins axi_uartlite_mb/interrupt] \
   [get_bd_pins zynq_ultra_ps_pl/pl_ps_irq0]
   connect_bd_net -net coresight_reset_250M_peripheral_aresetn  [get_bd_pins coresight_reset_250M/peripheral_aresetn] \
@@ -1913,9 +1943,11 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   [get_bd_pins axis_data_fifo_stm/m_axis_aclk] \
   [get_bd_pins axi_reset_250M/slowest_sync_clk] \
   [get_bd_pins axi_fifo_mm_etm0/s_axi_aclk] \
-  [get_bd_pins axi_fifo_mm_s_0/s_axi_aclk] \
+  [get_bd_pins axi_fifo_mm_stm/s_axi_aclk] \
   [get_bd_pins axi_uartlite_mb/s_axi_aclk] \
-  [get_bd_pins axi_smc_peripheral/aclk1]
+  [get_bd_pins axi_smc_peripheral/aclk1] \
+  [get_bd_pins axis_dwidth_converter_etm0/aclk] \
+  [get_bd_pins axis_dwidth_converter_stm/aclk]
   connect_bd_net -net zynq_ultra_ps_pl_pl_clk3  [get_bd_pins zynq_ultra_ps_pl/pl_clk3] \
   [get_bd_pins microblaze_reset_300M/slowest_sync_clk] \
   [get_bd_pins microblaze_riscv_0/Clk] \
@@ -1931,10 +1963,8 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   [get_bd_pins coresight_decoder/i_data]
 
   # Create address segments
-  assign_bd_address -offset 0x80040000 -range 0x00010000 -target_address_space [get_bd_addr_spaces microblaze_riscv_0/Data] [get_bd_addr_segs axi_fifo_mm_etm0/S_AXI/Mem0] -force
-  assign_bd_address -offset 0x80010000 -range 0x00010000 -target_address_space [get_bd_addr_spaces microblaze_riscv_0/Data] [get_bd_addr_segs axi_fifo_mm_etm0/S_AXI_FULL/Mem1] -force
-  assign_bd_address -offset 0x80020000 -range 0x00010000 -target_address_space [get_bd_addr_spaces microblaze_riscv_0/Data] [get_bd_addr_segs axi_fifo_mm_s_0/S_AXI/Mem0] -force
-  assign_bd_address -offset 0x80030000 -range 0x00010000 -target_address_space [get_bd_addr_spaces microblaze_riscv_0/Data] [get_bd_addr_segs axi_fifo_mm_s_0/S_AXI_FULL/Mem1] -force
+  assign_bd_address -offset 0x80010000 -range 0x00010000 -target_address_space [get_bd_addr_spaces microblaze_riscv_0/Data] [get_bd_addr_segs axi_fifo_mm_etm0/S_AXI/Mem0] -force
+  assign_bd_address -offset 0x80020000 -range 0x00010000 -with_name SEG_axi_fifo_mm_s_0_Mem0 -target_address_space [get_bd_addr_spaces microblaze_riscv_0/Data] [get_bd_addr_segs axi_fifo_mm_stm/S_AXI/Mem0] -force
   assign_bd_address -offset 0x80000000 -range 0x00010000 -with_name SEG_axi_uartlite_0_Reg -target_address_space [get_bd_addr_spaces microblaze_riscv_0/Data] [get_bd_addr_segs axi_uartlite_mb/S_AXI/Reg] -force
   assign_bd_address -offset 0x40000000 -range 0x40000000 -with_name SEG_ddr4_0_C0_DDR4_ADDRESS_BLOCK -target_address_space [get_bd_addr_spaces microblaze_riscv_0/Data] [get_bd_addr_segs pl_ddr4_sodimm/C0_DDR4_MEMORY_MAP/C0_DDR4_ADDRESS_BLOCK] -force
   assign_bd_address -offset 0x00000000 -range 0x00004000 -target_address_space [get_bd_addr_spaces microblaze_riscv_0/Data] [get_bd_addr_segs microblaze_riscv_0_local_memory/dlmb_bram_if_cntlr/SLMB/Mem] -force
@@ -1946,6 +1976,7 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   # Restore current instance
   current_bd_instance $oldCurInst
 
+  validate_bd_design
   save_bd_design
 }
 # End of create_root_design()
@@ -1957,6 +1988,4 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
 
 create_root_design ""
 
-
-common::send_gid_msg -ssname BD::TCL -id 2053 -severity "WARNING" "This Tcl script was generated from a block design that has not been validated. It is possible that design <$design_name> may result in errors during validation."
 
