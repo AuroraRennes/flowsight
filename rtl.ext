@@ -1,0 +1,3 @@
+# Decoder RTL from decode-sight (submodule), see vivgit README
+ext/decode-sight/rtl/coresight-trace-decoder
+ext/decode-sight/rtl/stats
