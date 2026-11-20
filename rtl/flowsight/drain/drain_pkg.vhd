@@ -1,0 +1,110 @@
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+-- Drain package: the compactor's events, the block table's layout and the drain's report codes
+
+package drain_pkg is
+
+    -- Events: one 64-bit AXI-Stream beat each. Bits 63:61 hold the kind, 60:56 a count or a code,
+    -- 55:32 atom bits (bit 32 the oldest, E = 1) or a number, 31:0 an address.
+
+    -- Atoms, the last one E, then the target. Without atoms: execution is now at the address
+    -- (back from the kernel, or a sync).
+    constant KIND_BRANCH    : std_logic_vector(2 downto 0) := "000";
+    -- Atoms, all N
+    constant KIND_ATOMS     : std_logic_vector(2 downto 0) := "001";
+    -- The exception type, and the address execution would have resumed at
+    constant KIND_EXCEPTION : std_logic_vector(2 downto 0) := "010";
+    -- The others lose the position until the next target: the ETM lost trace, the compactor
+    -- dropped events, a new context ID, the trace broke an assumption of the compactor
+    constant KIND_OVERFLOW  : std_logic_vector(2 downto 0) := "011";
+    constant KIND_LOST      : std_logic_vector(2 downto 0) := "100";
+    constant KIND_CONTEXT   : std_logic_vector(2 downto 0) := "101";
+    constant KIND_ERROR     : std_logic_vector(2 downto 0) := "110";
+
+    -- The target of a branch that left the traced range
+    constant OUTSIDE : std_logic_vector(31 downto 0) := x"FFFFFFFF";
+
+    -- Table entry (.hbngbbt), little-endian, 4-aligned:
+    --   +0  block address
+    --   +4  annotation address
+    --   +8  bits 14:0 the instruction count, bit 15 set when the block ends in a waypoint (branch,
+    --       call, return or isb), bits 31:16 the send count
+    --   +12 each send's instruction index, 16 bits, in instruction order, padded to 4 bytes
+    -- Index (.hbngidx): 8-byte records sorted by address, the block's address then its entry's
+    -- offset in the table.
+    constant ENTRY_HEADER : natural := 12;  -- bytes before the send indices
+
+    -- Reports: the trace and the table disagree, the position is lost
+    constant REPORT_NOT_A_BLOCK : std_logic_vector(3 downto 0) := x"1";  -- a target neither the start of a block nor untracked
+    constant REPORT_LEFT_RANGE  : std_logic_vector(3 downto 0) := x"2";  -- a branch left the traced range
+    constant REPORT_PAST_BLOCK  : std_logic_vector(3 downto 0) := x"3";  -- an exception past a waypoint without its atom
+    constant REPORT_OFF_TABLE   : std_logic_vector(3 downto 0) := x"4";  -- execution continued after the last entry
+    constant REPORT_NO_TARGET   : std_logic_vector(3 downto 0) := x"5";  -- an E atom without a target
+    constant REPORT_STACK_FULL  : std_logic_vector(3 downto 0) := x"6";  -- a signal nested deeper than the stack
+
+    -- Where execution is: an entry and the next of its instructions to run, or untracked code
+    type position_t is record
+        valid   : std_logic;                  -- the position is known
+        tracked : std_logic;                  -- in an entry; else untracked code at addr
+        offset  : unsigned(31 downto 0);      -- the entry's offset in the table
+        addr    : unsigned(31 downto 0);      -- the block's address (untracked: where execution is)
+        count   : unsigned(14 downto 0);      -- the block's instructions
+        wp      : std_logic;                  -- the block ends in a waypoint
+        nsends  : unsigned(15 downto 0);      -- the block's sends
+        si      : unsigned(15 downto 0);      -- its next send to take
+        pos     : unsigned(14 downto 0);      -- its next instruction to run
+    end record;
+
+    constant POSITION_NONE : position_t := (
+        valid   => '0',
+        tracked => '0',
+        offset  => (others => '0'),
+        addr    => (others => '0'),
+        count   => (others => '0'),
+        wp      => '0',
+        nsends  => (others => '0'),
+        si      => (others => '0'),
+        pos     => (others => '0')
+    );
+
+    -- The offset of the entry after the one at offset with nsends sends
+    function next_offset(offset : unsigned(31 downto 0); nsends : unsigned(15 downto 0)) return unsigned;
+
+    -- c + 1, held at its maximum
+    function sat_inc(c : unsigned) return unsigned;
+
+    -- The bits needed to number n things
+    function clog2(n : positive) return natural;
+
+end package;
+
+package body drain_pkg is
+
+    function next_offset(offset : unsigned(31 downto 0); nsends : unsigned(15 downto 0)) return unsigned is
+        variable pairs : unsigned(31 downto 0);
+    begin
+        pairs := shift_right(resize(nsends, 32) + 1, 1);
+        return offset + ENTRY_HEADER + shift_left(pairs, 2);
+    end function;
+
+    function sat_inc(c : unsigned) return unsigned is
+        variable all_ones : unsigned(c'range) := (others => '1');
+    begin
+        if c = all_ones then
+            return c;
+        end if;
+        return c + 1;
+    end function;
+
+    function clog2(n : positive) return natural is
+        variable bits : natural := 0;
+    begin
+        while 2 ** bits < n loop
+            bits := bits + 1;
+        end loop;
+        return bits;
+    end function;
+
+end package body;
