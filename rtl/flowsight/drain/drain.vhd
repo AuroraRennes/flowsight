@@ -17,11 +17,15 @@ use work.drain_pkg.all;
 -- cut down to one beat. One read is in flight at a time: entering a block
 -- reads two words of its entry, a pair of send indices costs a read, and a
 -- target cache miss a binary search of the index.
+--
+-- The work knob (i_work_cycles) spends that many more cycles on each block
+-- entered, standing for the work of the coprocessor's back end.
 
 entity drain is
     generic (
         CACHE_LINES : positive := 256;  -- target cache lines, a power of two
-        STACK_DEPTH : positive := 4     -- signal handlers nested
+        STACK_DEPTH : positive := 4;    -- signal handlers nested
+        MAX_SKIPS   : positive := 8     -- untracked ranges
     );
     port (
         aclk    : in  std_logic;
@@ -32,6 +36,14 @@ entity drain is
         i_table_size  : in unsigned(31 downto 0);  -- its size in bytes
         i_index_base  : in unsigned(31 downto 0);  -- where .hbngidx starts
         i_index_count : in unsigned(31 downto 0);  -- its records
+        i_work_cycles : in unsigned(7 downto 0);   -- extra cycles per block entered
+
+        -- Untracked ranges [lo, hi), written one at a time after reset
+        i_skip_we    : in std_logic;
+        i_skip_sel   : in natural range 0 to MAX_SKIPS - 1;
+        i_skip_lo    : in unsigned(31 downto 0);
+        i_skip_hi    : in unsigned(31 downto 0);
+        i_skip_count : in natural range 0 to MAX_SKIPS;
 
         -- Events from the compactor
         s_event_tdata  : in  std_logic_vector(63 downto 0);
@@ -91,8 +103,8 @@ architecture rtl of drain is
         -- subroutines, returning to ret_state
         S_RUN, S_RUN_IDX, S_RUN_POP,                           -- run_to(run_end)
         S_NEXT_ENTRY,                                          -- the next entry
-        S_GO, S_CACHE, S_SEARCH, S_SEARCH_CMP, S_SEARCH_OFF,  -- go(target) or find(target)
-        S_ENTER, S_ENTER_W0, S_ENTER_W2,                       -- enter(enter_off)
+        S_GO, S_CACHE, S_SEARCH, S_SEARCH_CMP, S_SEARCH_OFF, S_SKIP,  -- go(target) or find(target)
+        S_ENTER, S_ENTER_W0, S_ENTER_W2, S_WORK,               -- enter(enter_off)
         -- one memory read, returning to mem_ret
         S_MEM_REQ, S_MEM_RESP
     );
@@ -128,6 +140,7 @@ architecture rtl of drain is
     signal go_target : unsigned(31 downto 0);
     signal go_find   : std_logic;  -- find: no lookup counted, no report
     signal enter_off : unsigned(31 downto 0);
+    signal work_cnt  : unsigned(7 downto 0);
 
     -- The send index pair last read
     signal pair_word : std_logic_vector(31 downto 0);
@@ -146,6 +159,10 @@ architecture rtl of drain is
     signal cache_tag   : addr_array_t(0 to CACHE_LINES - 1);
     signal cache_off   : addr_array_t(0 to CACHE_LINES - 1);
     signal cache_valid : std_logic_vector(CACHE_LINES - 1 downto 0);
+
+    -- Untracked ranges (.hbngskip)
+    signal skip_lo : addr_array_t(0 to MAX_SKIPS - 1);
+    signal skip_hi : addr_array_t(0 to MAX_SKIPS - 1);
 
     -- Counters
     signal events, blocks, sends, lookups, cache_hits, mem_reads, mem_wait : unsigned(31 downto 0);
@@ -187,6 +204,7 @@ begin
         variable line       : natural range 0 to CACHE_LINES - 1;
         variable m          : unsigned(31 downto 0);
         variable sb         : unsigned(17 downto 0);
+        variable skipped    : boolean;
 
         procedure report_lost(code : std_logic_vector(3 downto 0); addr : unsigned(31 downto 0)) is
         begin
@@ -229,6 +247,8 @@ begin
                 arvalid         <= '0';
                 pair_ok         <= '0';
                 cache_valid     <= (others => '0');
+                skip_lo         <= (others => (others => '0'));
+                skip_hi         <= (others => (others => '0'));
                 events          <= (others => '0');
                 blocks          <= (others => '0');
                 sends           <= (others => '0');
@@ -242,6 +262,10 @@ begin
                 signals         <= (others => '0');
                 untracked_atoms <= (others => '0');
             else
+                if i_skip_we = '1' then
+                    skip_lo(i_skip_sel) <= i_skip_lo;
+                    skip_hi(i_skip_sel) <= i_skip_hi;
+                end if;
                 if state /= S_IDLE then
                     busy <= sat_inc(busy);
                 end if;
@@ -273,7 +297,10 @@ begin
                                         state <= S_ATOM;
                                     end if;
                                 when KIND_EXCEPTION =>
-                                    if cur.valid = '1' then
+                                    if cur.valid = '1' and cur.tracked = '0' then
+                                        cur.addr <= unsigned(s_event_tdata(31 downto 0));
+                                        state    <= S_EXC_SAVE;
+                                    elsif cur.valid = '1' then
                                         state <= S_EXC_LOOP;
                                     else
                                         state <= S_EXC_SAVE;
@@ -292,7 +319,7 @@ begin
                     ----------------------------------------------------------------------------
 
                     when S_ATOM =>
-                        if cur.valid = '0' then
+                        if cur.valid = '0' or cur.tracked = '0' then
                             untracked_atoms <= sat_inc(untracked_atoms);
                             if has_target then
                                 call_go(ev_addr, '0', S_ATOM_NEXT);
@@ -522,11 +549,7 @@ begin
                             mid <= m;
                             read_word(i_index_base + shift_left(m, 3), S_SEARCH_CMP);
                         else
-                            if go_find = '0' then
-                                report_lost(REPORT_NOT_A_BLOCK, go_target);
-                            end if;
-                            cur.valid <= '0';
-                            state     <= ret_state;
+                            state <= S_SKIP;
                         end if;
 
                     when S_SEARCH_CMP =>
@@ -547,6 +570,27 @@ begin
                         cache_valid(line) <= '1';
                         enter_off         <= unsigned(mem_data);
                         state             <= S_ENTER;
+
+                    -- In an untracked range, atoms are dropped until a branch reaches an entry
+                    when S_SKIP =>
+                        skipped := false;
+                        for k in 0 to MAX_SKIPS - 1 loop
+                            if k < i_skip_count
+                               and skip_lo(k) <= go_target and go_target < skip_hi(k) then
+                                skipped := true;
+                            end if;
+                        end loop;
+                        if skipped then
+                            cur         <= POSITION_NONE;
+                            cur.valid   <= '1';
+                            cur.addr    <= go_target;
+                        else
+                            if go_find = '0' then
+                                report_lost(REPORT_NOT_A_BLOCK, go_target);
+                            end if;
+                            cur.valid <= '0';
+                        end if;
+                        state <= ret_state;
 
                     ----------------------------------------------------------------------------
                     -- enter(enter_off): read the entry's header (its address, then its counts),
@@ -573,7 +617,15 @@ begin
                         o_visit_valid <= '1';
                         o_visit_addr  <= cur.addr;
                         blocks        <= sat_inc(blocks);
-                        state         <= ret_state;
+                        work_cnt      <= i_work_cycles;
+                        state         <= S_WORK;
+
+                    when S_WORK =>
+                        if work_cnt = 0 then
+                            state <= ret_state;
+                        else
+                            work_cnt <= work_cnt - 1;
+                        end if;
 
                     ----------------------------------------------------------------------------
                     -- One memory read
