@@ -16,9 +16,12 @@ use work.drain_pkg.all;
 -- Table memory: 32-bit words on byte addresses, through an AXI4 read channel
 -- cut down to one beat. One read is in flight at a time: entering a block
 -- reads two words of its entry, a pair of send indices costs a read, and a
--- taken branch a binary search of the index.
+-- target cache miss a binary search of the index.
 
 entity drain is
+    generic (
+        CACHE_LINES : positive := 256  -- target cache lines, a power of two
+    );
     port (
         aclk    : in  std_logic;
         aresetn : in  std_logic;
@@ -63,6 +66,7 @@ entity drain is
         o_blocks          : out unsigned(31 downto 0);  -- entered from their start
         o_sends           : out unsigned(31 downto 0);
         o_lookups         : out unsigned(31 downto 0);  -- branch targets
+        o_cache_hits      : out unsigned(31 downto 0);
         o_mem_reads       : out unsigned(31 downto 0);
         o_mem_wait_cycles : out unsigned(31 downto 0);  -- waiting for the table memory
         o_send_stall      : out unsigned(31 downto 0);  -- cycles waiting for a send
@@ -74,6 +78,8 @@ end entity;
 
 architecture rtl of drain is
 
+    constant LINE_BITS : natural := clog2(CACHE_LINES);
+
     type state_t is (
         S_IDLE,
         -- atoms
@@ -83,7 +89,7 @@ architecture rtl of drain is
         -- subroutines, returning to ret_state
         S_RUN, S_RUN_IDX, S_RUN_POP,                           -- run_to(run_end)
         S_NEXT_ENTRY,                                          -- the next entry
-        S_GO, S_SEARCH, S_SEARCH_CMP, S_SEARCH_OFF,           -- go(target)
+        S_GO, S_CACHE, S_SEARCH, S_SEARCH_CMP, S_SEARCH_OFF,  -- go(target)
         S_ENTER, S_ENTER_W0, S_ENTER_W2,                       -- enter(enter_off)
         -- one memory read, returning to mem_ret
         S_MEM_REQ, S_MEM_RESP
@@ -121,9 +127,23 @@ architecture rtl of drain is
     signal mem_data : std_logic_vector(31 downto 0);
     signal arvalid  : std_logic;
 
+    -- Target cache, direct-mapped: target -> entry offset
+    type addr_array_t is array (natural range <>) of unsigned(31 downto 0);
+    signal cache_tag   : addr_array_t(0 to CACHE_LINES - 1);
+    signal cache_off   : addr_array_t(0 to CACHE_LINES - 1);
+    signal cache_valid : std_logic_vector(CACHE_LINES - 1 downto 0);
+
     -- Counters
-    signal events, blocks, sends, lookups, mem_reads, mem_wait : unsigned(31 downto 0);
-    signal send_stall, busy, reports, untracked_atoms          : unsigned(31 downto 0);
+    signal events, blocks, sends, lookups, cache_hits, mem_reads, mem_wait : unsigned(31 downto 0);
+    signal send_stall, busy, reports, untracked_atoms                      : unsigned(31 downto 0);
+
+    function line_of(target : unsigned(31 downto 0)) return natural is
+    begin
+        if LINE_BITS = 0 then
+            return 0;
+        end if;
+        return to_integer(target(LINE_BITS + 1 downto 2));
+    end function;
 
 begin
 
@@ -136,6 +156,7 @@ begin
     o_blocks          <= blocks;
     o_sends           <= sends;
     o_lookups         <= lookups;
+    o_cache_hits      <= cache_hits;
     o_mem_reads       <= mem_reads;
     o_mem_wait_cycles <= mem_wait;
     o_send_stall      <= send_stall;
@@ -147,6 +168,7 @@ begin
         variable e          : std_logic;
         variable has_target : boolean;
         variable idx        : unsigned(15 downto 0);
+        variable line       : natural range 0 to CACHE_LINES - 1;
         variable m          : unsigned(31 downto 0);
         variable sb         : unsigned(17 downto 0);
 
@@ -186,10 +208,12 @@ begin
                 cur             <= POSITION_NONE;
                 arvalid         <= '0';
                 pair_ok         <= '0';
+                cache_valid     <= (others => '0');
                 events          <= (others => '0');
                 blocks          <= (others => '0');
                 sends           <= (others => '0');
                 lookups         <= (others => '0');
+                cache_hits      <= (others => '0');
                 mem_reads       <= (others => '0');
                 mem_wait        <= (others => '0');
                 send_stall      <= (others => '0');
@@ -359,8 +383,8 @@ begin
                         end if;
 
                     ----------------------------------------------------------------------------
-                    -- go(target): a taken branch, or execution at a target; a binary search of
-                    -- the index
+                    -- go(target): a taken branch, or execution at a target. The cache first,
+                    -- then a binary search of the index.
                     ----------------------------------------------------------------------------
 
                     when S_GO =>
@@ -369,6 +393,16 @@ begin
                             report_lost(REPORT_LEFT_RANGE, go_target);
                             cur.valid <= '0';
                             state     <= ret_state;
+                        else
+                            state <= S_CACHE;
+                        end if;
+
+                    when S_CACHE =>
+                        line := line_of(go_target);
+                        if cache_valid(line) = '1' and cache_tag(line) = go_target then
+                            cache_hits <= sat_inc(cache_hits);
+                            enter_off  <= cache_off(line);
+                            state      <= S_ENTER;
                         else
                             lo    <= (others => '0');
                             hi    <= i_index_count;
@@ -398,8 +432,12 @@ begin
                         end if;
 
                     when S_SEARCH_OFF =>
-                        enter_off <= unsigned(mem_data);
-                        state     <= S_ENTER;
+                        line := line_of(go_target);
+                        cache_tag(line)   <= go_target;
+                        cache_off(line)   <= unsigned(mem_data);
+                        cache_valid(line) <= '1';
+                        enter_off         <= unsigned(mem_data);
+                        state             <= S_ENTER;
 
                     ----------------------------------------------------------------------------
                     -- enter(enter_off): read the entry's header (its address, then its counts),
