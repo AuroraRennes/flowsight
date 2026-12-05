@@ -36,9 +36,25 @@ make PROJECT=flowsight impl      # implementation, produces .xsa/.bit/.bin
 | `bd/flowsight.tcl` | block design |
 | `constraints/flowsight/` | PL DDR4 SODIMM, PMOD UART of the MicroBlaze, asynchronous clock groups |
 | `ext/decode-sight/` | decoder submodule; `rtl.ext` lists the directories used (`rtl/coresight-trace-decoder`, `rtl/stats`) |
+| `rtl/flowsight/drain/` | the drain (`drain.vhd`, `drain_pkg.vhd`), not in the block design yet |
+| `sim/` | testbenches; `sim/data/` their inputs |
 | `scripts/` | vivgit submodule |
 
-FlowSight's own RTL will go in `rtl/`, and the MicroBlaze applications in `microblaze/`.
+The MicroBlaze applications will go in `microblaze/`.
+
+### Drain
+
+The drain follows the compactor's events through the HBNG block table and takes each block's sends,
+the front end of the coprocessor alone (header of `rtl/flowsight/drain/drain.vhd`). `drain_tb` runs it on
+the cases listed in `sim/data/drain_cases.txt` and checks its walk against InSight's model of it:
+
+```bash
+make PROJECT=flowsight sim TB=drain_tb SIM_TIME=all
+```
+
+The cases in `sim/data/` are small hand-made programs, written by `sim/data/drain_examples.py` from
+InSight's environment. A traced program gives a case with
+`insight drain <elf> <trace> --testbench <prefix>`.
 
 ### Block design
 
