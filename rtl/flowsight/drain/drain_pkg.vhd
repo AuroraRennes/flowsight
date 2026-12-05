@@ -31,10 +31,11 @@ package drain_pkg is
     --   +4  annotation address
     --   +8  bits 14:0 the instruction count, bit 15 set when the block ends in a waypoint (branch,
     --       call, return or isb), bits 31:16 the send count
-    --   +12 each send's instruction index, 16 bits, in instruction order, padded to 4 bytes
+    --   +12 the number of annotation words, 16 bits
+    --   +14 each send's instruction index, 16 bits, in instruction order, padded to 4 bytes
     -- Index (.hbngidx): 8-byte records sorted by address, the block's address then its entry's
     -- offset in the table.
-    constant ENTRY_HEADER : natural := 12;  -- bytes before the send indices
+    constant ENTRY_HEADER : natural := 14;  -- bytes before the send indices
 
     -- Reports: the trace and the table disagree, the position is lost
     constant REPORT_NOT_A_BLOCK : std_logic_vector(3 downto 0) := x"1";  -- a target neither the start of a block nor untracked
@@ -72,6 +73,10 @@ package drain_pkg is
     -- The offset of the entry after the one at offset with nsends sends
     function next_offset(offset : unsigned(31 downto 0); nsends : unsigned(15 downto 0)) return unsigned;
 
+    -- Where send si's index is in its entry: the byte offset, whose bits 17:2 select the word and
+    -- bit 1 the half
+    function send_byte(si : unsigned(15 downto 0)) return unsigned;
+
     -- c + 1, held at its maximum
     function sat_inc(c : unsigned) return unsigned;
 
@@ -83,10 +88,15 @@ end package;
 package body drain_pkg is
 
     function next_offset(offset : unsigned(31 downto 0); nsends : unsigned(15 downto 0)) return unsigned is
-        variable pairs : unsigned(31 downto 0);
+        variable past : unsigned(31 downto 0);
     begin
-        pairs := shift_right(resize(nsends, 32) + 1, 1);
-        return offset + ENTRY_HEADER + shift_left(pairs, 2);
+        past := offset + send_byte(nsends) + 3;
+        return past(31 downto 2) & "00";
+    end function;
+
+    function send_byte(si : unsigned(15 downto 0)) return unsigned is
+    begin
+        return to_unsigned(ENTRY_HEADER, 18) + shift_left(resize(si, 18), 1);
     end function;
 
     function sat_inc(c : unsigned) return unsigned is
