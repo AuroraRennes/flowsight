@@ -1,0 +1,9 @@
+standard = "2008"
+
+[libraries]
+flowsight.files = [
+  'rtl/**/*.vhd',
+  'sim/*.vhd',
+  'ext/decode-sight/rtl/coresight-trace-decoder/**/*.vhd',
+  'ext/decode-sight/rtl/stats/**/*.vhd',
+]
