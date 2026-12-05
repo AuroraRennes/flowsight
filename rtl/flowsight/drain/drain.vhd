@@ -20,7 +20,8 @@ use work.drain_pkg.all;
 
 entity drain is
     generic (
-        CACHE_LINES : positive := 256  -- target cache lines, a power of two
+        CACHE_LINES : positive := 256;  -- target cache lines, a power of two
+        STACK_DEPTH : positive := 4     -- signal handlers nested
     );
     port (
         aclk    : in  std_logic;
@@ -65,13 +66,14 @@ entity drain is
         o_events          : out unsigned(31 downto 0);
         o_blocks          : out unsigned(31 downto 0);  -- entered from their start
         o_sends           : out unsigned(31 downto 0);
-        o_lookups         : out unsigned(31 downto 0);  -- branch targets
+        o_lookups         : out unsigned(31 downto 0);  -- branch targets, returns from the kernel
         o_cache_hits      : out unsigned(31 downto 0);
         o_mem_reads       : out unsigned(31 downto 0);
         o_mem_wait_cycles : out unsigned(31 downto 0);  -- waiting for the table memory
         o_send_stall      : out unsigned(31 downto 0);  -- cycles waiting for a send
         o_busy_cycles     : out unsigned(31 downto 0);  -- not waiting for an event
         o_reports         : out unsigned(31 downto 0);
+        o_signals         : out unsigned(31 downto 0);
         o_untracked_atoms : out unsigned(31 downto 0)   -- atoms with no known block
     );
 end entity;
@@ -84,12 +86,12 @@ architecture rtl of drain is
         S_IDLE,
         -- atoms
         S_ATOM, S_ATOM_WP, S_ATOM_WP_NEXT, S_ATOM_END, S_ATOM_NEXT,
-        -- execution at a target without a traced branch
-        S_REENTER,
+        -- exceptions and returns from the kernel
+        S_EXC_LOOP, S_EXC_NEXT, S_EXC_SAVE, S_REENTER,
         -- subroutines, returning to ret_state
         S_RUN, S_RUN_IDX, S_RUN_POP,                           -- run_to(run_end)
         S_NEXT_ENTRY,                                          -- the next entry
-        S_GO, S_CACHE, S_SEARCH, S_SEARCH_CMP, S_SEARCH_OFF,  -- go(target)
+        S_GO, S_CACHE, S_SEARCH, S_SEARCH_CMP, S_SEARCH_OFF,  -- go(target) or find(target)
         S_ENTER, S_ENTER_W0, S_ENTER_W2,                       -- enter(enter_off)
         -- one memory read, returning to mem_ret
         S_MEM_REQ, S_MEM_RESP
@@ -109,9 +111,22 @@ architecture rtl of drain is
     -- Where execution is
     signal cur : position_t;
 
+    -- After an exception: its address and the position there
+    signal resume_valid : std_logic;
+    signal resume_addr  : unsigned(31 downto 0);
+    signal resume_pos   : position_t;
+
+    -- Signal handlers running: where each signal interrupted
+    type addr_array_t is array (natural range <>) of unsigned(31 downto 0);
+    type position_array_t is array (natural range <>) of position_t;
+    signal stack_addr : addr_array_t(0 to STACK_DEPTH - 1);
+    signal stack_pos  : position_array_t(0 to STACK_DEPTH - 1);
+    signal sp         : natural range 0 to STACK_DEPTH;
+
     -- Subroutine arguments
     signal run_end   : unsigned(14 downto 0);
     signal go_target : unsigned(31 downto 0);
+    signal go_find   : std_logic;  -- find: no lookup counted, no report
     signal enter_off : unsigned(31 downto 0);
 
     -- The send index pair last read
@@ -128,14 +143,13 @@ architecture rtl of drain is
     signal arvalid  : std_logic;
 
     -- Target cache, direct-mapped: target -> entry offset
-    type addr_array_t is array (natural range <>) of unsigned(31 downto 0);
     signal cache_tag   : addr_array_t(0 to CACHE_LINES - 1);
     signal cache_off   : addr_array_t(0 to CACHE_LINES - 1);
     signal cache_valid : std_logic_vector(CACHE_LINES - 1 downto 0);
 
     -- Counters
     signal events, blocks, sends, lookups, cache_hits, mem_reads, mem_wait : unsigned(31 downto 0);
-    signal send_stall, busy, reports, untracked_atoms                      : unsigned(31 downto 0);
+    signal send_stall, busy, reports, signals, untracked_atoms             : unsigned(31 downto 0);
 
     function line_of(target : unsigned(31 downto 0)) return natural is
     begin
@@ -162,11 +176,13 @@ begin
     o_send_stall      <= send_stall;
     o_busy_cycles     <= busy;
     o_reports         <= reports;
+    o_signals         <= signals;
     o_untracked_atoms <= untracked_atoms;
 
     walk : process(aclk)
         variable e          : std_logic;
         variable has_target : boolean;
+        variable start, stop, diff : unsigned(31 downto 0);
         variable idx        : unsigned(15 downto 0);
         variable line       : natural range 0 to CACHE_LINES - 1;
         variable m          : unsigned(31 downto 0);
@@ -189,9 +205,10 @@ begin
             state        <= S_MEM_REQ;
         end procedure;
 
-        procedure call_go(target : unsigned(31 downto 0); ret : state_t) is
+        procedure call_go(target : unsigned(31 downto 0); find : std_logic; ret : state_t) is
         begin
             go_target <= target;
+            go_find   <= find;
             ret_state <= ret;
             state     <= S_GO;
         end procedure;
@@ -206,6 +223,9 @@ begin
                 ret_state       <= S_IDLE;
                 mem_ret         <= S_IDLE;
                 cur             <= POSITION_NONE;
+                resume_valid    <= '0';
+                resume_pos      <= POSITION_NONE;
+                sp              <= 0;
                 arvalid         <= '0';
                 pair_ok         <= '0';
                 cache_valid     <= (others => '0');
@@ -219,6 +239,7 @@ begin
                 send_stall      <= (others => '0');
                 busy            <= (others => '0');
                 reports         <= (others => '0');
+                signals         <= (others => '0');
                 untracked_atoms <= (others => '0');
             else
                 if state /= S_IDLE then
@@ -251,10 +272,16 @@ begin
                                     else
                                         state <= S_ATOM;
                                     end if;
+                                when KIND_EXCEPTION =>
+                                    if cur.valid = '1' then
+                                        state <= S_EXC_LOOP;
+                                    else
+                                        state <= S_EXC_SAVE;
+                                    end if;
                                 when others =>
-                                    -- EXCEPTION, OVERFLOW, LOST, CONTEXT, ERROR: lost until the
-                                    -- next target
-                                    cur.valid <= '0';
+                                    -- OVERFLOW, LOST, CONTEXT, ERROR: lost until the next target
+                                    cur.valid    <= '0';
+                                    resume_valid <= '0';
                             end case;
                         end if;
 
@@ -268,7 +295,7 @@ begin
                         if cur.valid = '0' then
                             untracked_atoms <= sat_inc(untracked_atoms);
                             if has_target then
-                                call_go(ev_addr, S_ATOM_NEXT);
+                                call_go(ev_addr, '0', S_ATOM_NEXT);
                             else
                                 state <= S_ATOM_NEXT;
                             end if;
@@ -299,7 +326,7 @@ begin
                             ret_state <= S_ATOM_NEXT;
                             state     <= S_NEXT_ENTRY;
                         elsif has_target then
-                            call_go(ev_addr, S_ATOM_NEXT);
+                            call_go(ev_addr, '0', S_ATOM_NEXT);
                         else
                             report_lost(REPORT_NO_TARGET, cur.addr);
                             cur.valid <= '0';
@@ -314,12 +341,87 @@ begin
                             state  <= S_ATOM;
                         end if;
 
-                    -- Execution is at ev_addr without a traced branch
+                    ----------------------------------------------------------------------------
+                    -- Exceptions: run up to the address, keep the position for the return
+                    ----------------------------------------------------------------------------
+
+                    when S_EXC_LOOP =>
+                        start := cur.addr + shift_left(resize(cur.pos, 32), 2);
+                        stop  := cur.addr + shift_left(resize(cur.count, 32), 2);
+                        diff  := ev_addr - cur.addr;
+                        if cur.valid = '0' then
+                            state <= S_EXC_SAVE;
+                        elsif (start <= ev_addr and ev_addr < stop)
+                              or (ev_addr = stop and cur.wp = '0') then
+                            -- At the end of a block without a waypoint, the next one is entered
+                            -- when execution continues
+                            run_end   <= diff(16 downto 2);
+                            ret_state <= S_EXC_SAVE;
+                            state     <= S_RUN;
+                        elsif cur.wp = '1' then
+                            report_lost(REPORT_PAST_BLOCK, ev_addr);
+                            cur.valid <= '0';
+                            state     <= S_EXC_SAVE;
+                        else
+                            run_end   <= cur.count;
+                            ret_state <= S_EXC_NEXT;
+                            state     <= S_RUN;
+                        end if;
+
+                    when S_EXC_NEXT =>
+                        ret_state <= S_EXC_LOOP;
+                        state     <= S_NEXT_ENTRY;
+
+                    when S_EXC_SAVE =>
+                        resume_valid <= '1';
+                        resume_addr  <= ev_addr;
+                        resume_pos   <= cur;
+                        cur.valid    <= '0';
+                        state        <= S_IDLE;
+
+                    -- Execution is at ev_addr without a traced branch. At the address the
+                    -- exception would have resumed at, the position comes back; elsewhere, the
+                    -- kernel started a signal handler, and the position waits on the stack
+                    -- until execution comes back to that address.
                     when S_REENTER =>
-                        call_go(ev_addr, S_IDLE);
+                        pair_ok <= '0';
+                        if sp > 0 and stack_addr(sp - 1) = ev_addr then
+                            -- Back from a signal handler, where the signal interrupted
+                            sp           <= sp - 1;
+                            resume_valid <= '0';
+                            if stack_pos(sp - 1).valid = '1' then
+                                cur   <= stack_pos(sp - 1);
+                                state <= S_IDLE;
+                            else
+                                call_go(ev_addr, '1', S_IDLE);
+                            end if;
+                        elsif resume_valid = '1' and resume_addr = ev_addr then
+                            resume_valid <= '0';
+                            if resume_pos.valid = '1' then
+                                cur   <= resume_pos;
+                                state <= S_IDLE;
+                            else
+                                call_go(ev_addr, '1', S_IDLE);
+                            end if;
+                        else
+                            if resume_valid = '1' then
+                                -- The kernel went somewhere else: a signal handler
+                                resume_valid <= '0';
+                                signals      <= sat_inc(signals);
+                                if sp = STACK_DEPTH then
+                                    report_lost(REPORT_STACK_FULL, ev_addr);
+                                else
+                                    stack_addr(sp) <= resume_addr;
+                                    stack_pos(sp)  <= resume_pos;
+                                    sp             <= sp + 1;
+                                end if;
+                            end if;
+                            call_go(ev_addr, '0', S_IDLE);
+                        end if;
 
                     ----------------------------------------------------------------------------
-                    -- run_to(run_end): take the sends before instruction run_end
+                    -- run_to(run_end): take the sends before instruction run_end, so a block
+                    -- cut by an exception takes the rest when execution comes back
                     ----------------------------------------------------------------------------
 
                     when S_RUN =>
@@ -383,14 +485,19 @@ begin
                         end if;
 
                     ----------------------------------------------------------------------------
-                    -- go(target): a taken branch, or execution at a target. The cache first,
-                    -- then a binary search of the index.
+                    -- go(target): a taken branch or a return from the kernel; find(target): the
+                    -- same without counting a lookup or reporting. The cache first, then a
+                    -- binary search of the index.
                     ----------------------------------------------------------------------------
 
                     when S_GO =>
-                        lookups <= sat_inc(lookups);
+                        if go_find = '0' then
+                            lookups <= sat_inc(lookups);
+                        end if;
                         if go_target = unsigned(OUTSIDE) then
-                            report_lost(REPORT_LEFT_RANGE, go_target);
+                            if go_find = '0' then
+                                report_lost(REPORT_LEFT_RANGE, go_target);
+                            end if;
                             cur.valid <= '0';
                             state     <= ret_state;
                         else
@@ -415,7 +522,9 @@ begin
                             mid <= m;
                             read_word(i_index_base + shift_left(m, 3), S_SEARCH_CMP);
                         else
-                            report_lost(REPORT_NOT_A_BLOCK, go_target);
+                            if go_find = '0' then
+                                report_lost(REPORT_NOT_A_BLOCK, go_target);
+                            end if;
                             cur.valid <= '0';
                             state     <= ret_state;
                         end if;
