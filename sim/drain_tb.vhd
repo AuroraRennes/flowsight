@@ -7,33 +7,33 @@ use work.drain_pkg.all;
 
 -- drain testbench (VHDL-2008)
 --
--- Runs a drain (DUT "seq": drain_seq) on the cases listed in CASES, one prefix per line ('#'
--- starts a comment), each written by InSight (insight/drain/testbench.py) as <prefix>.<name>.hex:
---   config  the table's size, the index's offset and record count, the untracked ranges
---   mem     the table then the index, loaded at address 0 of the memory model
---   events  the compactor's events, fed as fast as the drain takes them
---   visits  each block the model entered, in order
---   sends   the instruction address of each send the model took, in order
---   expect  the model's reports, lookups, signals and untracked atoms
--- and checks for each case:
---   - the drain enters the same blocks and takes the same sends, in the same order, no more;
---   - it pops the send FIFO in order (send k carries the value k);
---   - its counters of reports, lookups, signals and untracked atoms match the model's;
---   - it never stops taking events for STUCK_CYCLES cycles.
--- The memory model answers each read MEM_LATENCY cycles after taking it. With SEND_GAPS, the send
--- FIFO is empty one cycle in three. Each case prints the drain's counters and its cycles per
--- event, the first measurement of the front end.
+-- Runs drain_seq (DUT "seq") or drain_pipe (DUT "pipe") on the cases listed
+-- in CASES, each a set of <prefix>.<name>.hex files:
+--   config, events          the table's layout and the events, for both
+--   mem, visits, sends,     seq: the table image, the blocks entered, the
+--   expect                  sends taken, the expected counters
+--   pipe, rank, counts,     pipe: the counts, the two tables, the items
+--   runs, items
+--
+-- Checks the walk (seq: blocks and sends; pipe: items) and the counters
+-- against the expected ones, and that the drain never stalls STUCK_CYCLES
+-- cycles. Prints the cycles per event of each case.
 
 entity drain_tb is
     generic (
-        DUT          : string   := "seq";     -- the drain under test
+        DUT          : string   := "seq";     -- "seq" or "pipe"
         CASES        : string   := "drain_cases.txt";
         MEM_WORDS    : positive := 2 ** 19;   -- 2 MB of table and index
         MEM_LATENCY  : positive := 4;
         WORK_CYCLES  : natural  := 0;
         CACHE_LINES  : positive := 256;
         SEND_GAPS    : boolean  := false;
-        STUCK_CYCLES : positive := 100000
+        STUCK_CYCLES : positive := 100000;
+        -- pipe
+        MAX_GROUPS     : positive := 2 ** 12;
+        MAX_ENTRIES    : positive := 2 ** 14;
+        RANK_LATENCY   : positive := 3;
+        RECORD_LATENCY : positive := 2
     );
 end entity;
 
@@ -81,6 +81,18 @@ architecture Simulation of drain_tb is
 
     signal events, blocks, sends, lookups, cache_hits, mem_reads, mem_wait : unsigned(31 downto 0);
     signal send_stall, busy, reports, signals, untracked_atoms             : unsigned(31 downto 0);
+
+    -- pipe
+    signal rank_base   : unsigned(31 downto 0) := (others => '0');
+    signal rank_size   : unsigned(31 downto 0) := (others => '0');
+    signal entries     : unsigned(31 downto 0) := (others => '0');
+    signal table_we    : std_logic := '0';
+    signal table_sel   : std_logic_vector(1 downto 0) := (others => '0');
+    signal table_addr  : unsigned(31 downto 0) := (others => '0');
+    signal table_data  : std_logic_vector(63 downto 0) := (others => '0');
+    signal item_tdata  : std_logic_vector(127 downto 0);
+    signal item_tvalid : std_logic;
+    signal items, records, item_stall : unsigned(31 downto 0);
 
     type mem_t is array (0 to MEM_WORDS - 1) of std_logic_vector(31 downto 0);
     signal mem : mem_t := (others => (others => '0'));
@@ -137,7 +149,7 @@ begin
 
     aclk <= not aclk after CLK_PERIOD / 2 when not done;
 
-    assert DUT = "seq" report "drain_tb: DUT is seq" severity failure;
+    assert DUT = "seq" or DUT = "pipe" report "drain_tb: DUT is seq or pipe" severity failure;
 
     seq_dut : if DUT = "seq" generate
         dut : entity work.drain_seq
@@ -190,6 +202,51 @@ begin
                 o_busy_cycles     => busy,
                 o_reports         => reports,
                 o_signals         => signals,
+                o_untracked_atoms => untracked_atoms
+            );
+    end generate;
+
+    pipe_dut : if DUT = "pipe" generate
+        dut : entity work.drain_pipe
+            generic map (
+                MAX_GROUPS     => MAX_GROUPS,
+                MAX_ENTRIES    => MAX_ENTRIES,
+                MAX_SKIPS      => MAX_SKIPS,
+                RANK_LATENCY   => RANK_LATENCY,
+                RECORD_LATENCY => RECORD_LATENCY
+            )
+            port map (
+                aclk              => aclk,
+                aresetn           => aresetn,
+                i_rank_base       => rank_base,
+                i_rank_size       => rank_size,
+                i_entries         => entries,
+                i_table_we        => table_we,
+                i_table_sel       => table_sel,
+                i_table_addr      => table_addr,
+                i_table_data      => table_data,
+                i_skip_we         => skip_we,
+                i_skip_sel        => skip_sel,
+                i_skip_lo         => skip_lo,
+                i_skip_hi         => skip_hi,
+                i_skip_count      => skip_count,
+                s_event_tdata     => event_tdata,
+                s_event_tvalid    => event_tvalid,
+                s_event_tready    => event_tready,
+                m_item_tdata      => item_tdata,
+                m_item_tvalid     => item_tvalid,
+                m_item_tready     => '1',
+                o_report_valid    => report_valid,
+                o_report_code     => report_code,
+                o_report_addr     => report_addr,
+                o_idle            => idle,
+                o_events          => events,
+                o_items           => items,
+                o_lookups         => lookups,
+                o_records         => records,
+                o_item_stall      => item_stall,
+                o_busy_cycles     => busy,
+                o_reports         => reports,
                 o_untracked_atoms => untracked_atoms
             );
     end generate;
@@ -259,6 +316,7 @@ begin
         variable expect : std_logic_vector(31 downto 0);
         variable nevents : natural;
         variable nskips  : natural;
+        variable ngroups, nitems, nreports : natural;
         type addrs_t is array (0 to MAX_SKIPS - 1) of unsigned(31 downto 0);
         variable los, his : addrs_t;
 
@@ -290,15 +348,64 @@ begin
             end loop;
             file_close(f);
             skip_count <= nskips;
-            file_open(f, prefix.all & ".mem.hex", read_mode);
-            n := 0;
-            while not endfile(f) loop
-                read_word(f, w32);
-                assert n < MEM_WORDS report "drain_tb: the table does not fit in MEM_WORDS" severity failure;
-                mem(n) <= w32;
-                n := n + 1;
-            end loop;
-            file_close(f);
+            if DUT = "seq" then
+                file_open(f, prefix.all & ".mem.hex", read_mode);
+                n := 0;
+                while not endfile(f) loop
+                    read_word(f, w32);
+                    assert n < MEM_WORDS report "drain_tb: the table does not fit in MEM_WORDS" severity failure;
+                    mem(n) <= w32;
+                    n := n + 1;
+                end loop;
+                file_close(f);
+            else
+                file_open(f, prefix.all & ".pipe.hex", read_mode);
+                read_word(f, w32); rank_base <= unsigned(w32);
+                read_word(f, w32); rank_size <= unsigned(w32);
+                read_word(f, w32); ngroups := to_integer(unsigned(w32));
+                read_word(f, w32); entries  <= unsigned(w32);
+                read_word(f, w32); nitems   := to_integer(unsigned(w32));
+                read_word(f, w32); nreports := to_integer(unsigned(w32));
+                file_close(f);
+                assert ngroups <= MAX_GROUPS report "drain_tb: more rank groups than MAX_GROUPS" severity failure;
+                -- The tables, one word per cycle
+                table_we <= '1';
+                table_sel <= TABLE_RANK_BITS;
+                file_open(f, prefix.all & ".rank.hex", read_mode);
+                n := 0;
+                while not endfile(f) loop
+                    read_word(f, w64);
+                    table_addr <= to_unsigned(n, 32);
+                    table_data <= w64;
+                    wait until rising_edge(aclk);
+                    n := n + 1;
+                end loop;
+                file_close(f);
+                table_sel <= TABLE_RANK_COUNTS;
+                file_open(f, prefix.all & ".counts.hex", read_mode);
+                n := 0;
+                while not endfile(f) loop
+                    read_word(f, w32);
+                    table_addr <= to_unsigned(n, 32);
+                    table_data <= x"00000000" & w32;
+                    wait until rising_edge(aclk);
+                    n := n + 1;
+                end loop;
+                file_close(f);
+                table_sel <= TABLE_RUNS;
+                file_open(f, prefix.all & ".runs.hex", read_mode);
+                n := 0;
+                while not endfile(f) loop
+                    read_word(f, w32);
+                    assert n < MAX_ENTRIES report "drain_tb: more entries than MAX_ENTRIES" severity failure;
+                    table_addr <= to_unsigned(n, 32);
+                    table_data <= x"00000000" & w32;
+                    wait until rising_edge(aclk);
+                    n := n + 1;
+                end loop;
+                file_close(f);
+                table_we <= '0';
+            end if;
             for i in 1 to 4 loop
                 wait until rising_edge(aclk);
             end loop;
@@ -355,26 +462,41 @@ begin
             end loop;
             wait until rising_edge(aclk);
 
-            file_open(f, prefix.all & ".expect.hex", read_mode);
-            read_word(f, expect); check("reports", reports, expect);
-            read_word(f, expect); check("lookups", lookups, expect);
-            read_word(f, expect); check("signals", signals, expect);
-            read_word(f, expect); check("untracked atoms", untracked_atoms, expect);
-            file_close(f);
+            if DUT = "seq" then
+                file_open(f, prefix.all & ".expect.hex", read_mode);
+                read_word(f, expect); check("reports", reports, expect);
+                read_word(f, expect); check("lookups", lookups, expect);
+                read_word(f, expect); check("signals", signals, expect);
+                read_word(f, expect); check("untracked atoms", untracked_atoms, expect);
+                file_close(f);
 
-            report "drain_tb: " & prefix.all & ": " & integer'image(nevents) & " events in "
-                & integer'image(cycles) & " cycles ("
-                & integer'image(cycles / maximum(nevents, 1)) & "."
-                & integer'image((cycles mod maximum(nevents, 1)) * 10 / maximum(nevents, 1)) & " per event), "
-                & integer'image(to_integer(blocks)) & " blocks, "
-                & integer'image(to_integer(sends)) & " sends, "
-                & integer'image(to_integer(lookups)) & " lookups, "
-                & integer'image(to_integer(cache_hits)) & " cache hits, "
-                & integer'image(to_integer(mem_reads)) & " memory reads ("
-                & integer'image(index_reads) & " in the index), "
-                & integer'image(to_integer(mem_wait)) & " cycles waiting for memory, "
-                & integer'image(to_integer(send_stall)) & " for sends, "
-                & integer'image(to_integer(reports)) & " reports";
+                report "drain_tb: " & prefix.all & ": " & integer'image(nevents) & " events in "
+                    & integer'image(cycles) & " cycles ("
+                    & integer'image(cycles / maximum(nevents, 1)) & "."
+                    & integer'image((cycles mod maximum(nevents, 1)) * 10 / maximum(nevents, 1)) & " per event), "
+                    & integer'image(to_integer(blocks)) & " blocks, "
+                    & integer'image(to_integer(sends)) & " sends, "
+                    & integer'image(to_integer(lookups)) & " lookups, "
+                    & integer'image(to_integer(cache_hits)) & " cache hits, "
+                    & integer'image(to_integer(mem_reads)) & " memory reads ("
+                    & integer'image(index_reads) & " in the index), "
+                    & integer'image(to_integer(mem_wait)) & " cycles waiting for memory, "
+                    & integer'image(to_integer(send_stall)) & " for sends, "
+                    & integer'image(to_integer(reports)) & " reports";
+            else
+                check("items", items, std_logic_vector(to_unsigned(nitems, 32)));
+                check("reports", reports, std_logic_vector(to_unsigned(nreports, 32)));
+
+                report "drain_tb: " & prefix.all & ": " & integer'image(nevents) & " events in "
+                    & integer'image(cycles) & " cycles ("
+                    & integer'image(cycles / maximum(nevents, 1)) & "."
+                    & integer'image((cycles mod maximum(nevents, 1)) * 10 / maximum(nevents, 1)) & " per event), "
+                    & integer'image(to_integer(items)) & " items, "
+                    & integer'image(to_integer(lookups)) & " rank reads, "
+                    & integer'image(to_integer(records)) & " record reads, "
+                    & integer'image(to_integer(untracked_atoms)) & " untracked atoms, "
+                    & integer'image(to_integer(reports)) & " reports";
+            end if;
 
             case_end <= not case_end;
             wait on case_ack;
@@ -464,6 +586,63 @@ begin
                 end if;
                 file_close(visits_f);
                 file_close(sends_f);
+                mon_errors <= errors;
+                case_ack <= not case_ack;
+            end loop;
+            file_close(cases_file);
+            wait;
+        end process;
+    end generate;
+
+    -- pipe: checks the items against the model's, as they come out
+    pipe_monitor : if DUT = "pipe" generate
+        monitor : process
+            file cases_file : text;
+            file items_f    : text;
+            variable prefix : line;
+            variable w128   : std_logic_vector(127 downto 0);
+            variable nitem  : natural;
+            variable errors : natural := 0;
+
+            procedure fail(message : string) is
+            begin
+                if errors < 20 then
+                    report "drain_tb: " & prefix.all & ": " & message severity error;
+                end if;
+                errors := errors + 1;
+            end procedure;
+        begin
+            file_open(cases_file, CASES, read_mode);
+            loop
+                next_case(cases_file, prefix);
+                exit when prefix = null;
+                wait on case_start;
+                file_open(items_f, prefix.all & ".items.hex", read_mode);
+                nitem := 0;
+                loop
+                    wait until rising_edge(aclk) or case_end'event;
+                    exit when case_end'event;
+                    if item_tvalid = '1' then
+                        if endfile(items_f) then
+                            fail("an extra item, " & to_hstring(item_tdata));
+                        else
+                            read_word(items_f, w128);
+                            if item_tdata /= w128 then
+                                fail("item " & integer'image(nitem) & " " & to_hstring(item_tdata)
+                                     & ", the model's " & to_hstring(w128));
+                            end if;
+                        end if;
+                        nitem := nitem + 1;
+                    end if;
+                    if report_valid = '1' then
+                        report "drain_tb: " & prefix.all & ": report " & to_hstring(report_code)
+                            & " at " & hex(report_addr);
+                    end if;
+                end loop;
+                if not endfile(items_f) then
+                    fail("the walk stopped after " & integer'image(nitem) & " items, the model has more");
+                end if;
+                file_close(items_f);
                 mon_errors <= errors;
                 case_ack <= not case_ack;
             end loop;

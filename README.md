@@ -36,7 +36,7 @@ make PROJECT=flowsight impl      # implementation, produces .xsa/.bit/.bin
 | `bd/flowsight.tcl` | block design |
 | `constraints/flowsight/` | PL DDR4 SODIMM, PMOD UART of the MicroBlaze, asynchronous clock groups |
 | `ext/decode-sight/` | decoder submodule; `rtl.ext` lists the directories used (`rtl/coresight-trace-decoder`, `rtl/stats`) |
-| `rtl/flowsight/drain/` | the drain (`drain_seq.vhd`, `drain_pkg.vhd`), not in the block design yet |
+| `rtl/flowsight/drain/` | the drains (`drain_seq.vhd`, `drain_pipe.vhd`, `drain_pkg.vhd`), not in the block design yet |
 | `sim/` | testbenches; `sim/data/` their inputs |
 | `scripts/` | vivgit submodule |
 
@@ -44,17 +44,22 @@ The MicroBlaze applications will go in `microblaze/`.
 
 ### Drain
 
-The drain follows the compactor's events through the HBNG block table and takes each block's sends,
-the front end of the coprocessor alone (header of `rtl/flowsight/drain/drain_seq.vhd`). `drain_tb` runs it on
-the cases listed in `sim/data/drain_cases.txt` and checks its walk against InSight's model of it:
+The drain follows the compactor's events through the HBNG tables and accounts for each block's
+sends, the front end of the coprocessor alone. There are two: `drain_seq`, the sequential baseline,
+walks the block table block by block and takes the sends; `drain_pipe` walks two small tables the
+post-link step builds (the rank map and one run record per entry) and gives one item per event, the
+range of entries it ran and their sends (headers of `rtl/flowsight/drain/drain_seq.vhd` and
+`drain_pipe.vhd`). `drain_tb` runs one of them (`DUT`, `seq` by default) on the cases listed in
+`sim/data/drain_cases.txt` and checks it against InSight's model of it:
 
 ```bash
 make PROJECT=flowsight sim TB=drain_tb SIM_TIME=all
+make PROJECT=flowsight sim TB=drain_tb SIM_TIME=all GENERICS="DUT=pipe"
 ```
 
 The cases in `sim/data/` are small hand-made programs, written by `sim/data/drain_examples.py` from
 InSight's environment. A traced program gives a case with
-`insight drain <elf> <trace> --testbench <prefix>`.
+`insight drain <elf> <trace> --testbench <prefix>`; `GENERICS="CASES=<list>"` runs other cases.
 
 ### Block design
 
