@@ -90,6 +90,17 @@ package drain_pkg is
     constant TABLE_RANK_COUNTS : std_logic_vector(1 downto 0) := "01";
     constant TABLE_RUNS        : std_logic_vector(1 downto 0) := "10";
 
+    -- A run record: the entries after this one in its run, and the run's sends
+    type run_t is record
+        length : unsigned(5 downto 0);
+        sends  : unsigned(10 downto 0);
+    end record;
+
+    -- The record read ports of drain_runs, each answer tagged with its walker
+    type run_array_t is array (natural range <>) of run_t;
+    type tag_array_t is array (natural range <>) of natural;
+    type entry_array_t is array (natural range <>) of unsigned(31 downto 0);
+
     -- c + 1, held at its maximum
     function sat_inc(c : unsigned) return unsigned;
 
