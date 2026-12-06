@@ -525,7 +525,11 @@ begin
                         n := n + 1;
                     end if;
                 end loop;
-                records <= records + n;
+                if records + n < records then
+                    records <= (others => '1');
+                else
+                    records <= records + n;
+                end if;
             end if;
         end if;
     end process;
