@@ -16,7 +16,8 @@ use work.drain_pkg.all;
 --   split   where an exception falls: the entry containing the address, and
 --           whether the address is that entry's start (the rank's end counts
 --           as the start of entry i_entries).
--- An address outside the rank, or not on an instruction, answers not ok.
+-- An address outside the rank, past the MAX_GROUPS groups held, or not on an
+-- instruction, answers not ok.
 
 entity drain_rank is
     generic (
@@ -120,7 +121,8 @@ begin
             stages(0).tag   <= s_tag;
             stages(0).split <= s_split;
             stages(0).pos   <= i(5 downto 0);
-            if diff(1 downto 0) /= "00" or i > i_rank_size or (s_split = '0' and i = i_rank_size) then
+            if diff(1 downto 0) /= "00" or i > i_rank_size or (s_split = '0' and i = i_rank_size)
+               or (i < i_rank_size and i(29 downto 6) >= MAX_GROUPS) then
                 stages(0).place <= OUTSIDE_RANK;
             elsif i = i_rank_size then
                 stages(0).place <= AT_END;
