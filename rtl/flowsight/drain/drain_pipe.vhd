@@ -6,25 +6,36 @@ use work.drain_pkg.all;
 
 -- Pipelined drain
 --
--- Reads two tables the post-link step emits, written by the PS into the
--- drain's memories:
---   .hbngrank  one bit per instruction, set where a block starts, and per
---              group of 64 bits the block starts before it: an address's
---              entry is the count plus the bits set below it;
+-- Reads two tables the post-link step emits, written by the PS:
+--   .hbngrank  where blocks start, held by drain_rank;
 --   .hbngruns  per entry, the entries up to the end of its run (the next one
---              ending in a waypoint) and the run's sends.
+--              ending in a waypoint) and the run's sends, held by drain_runs.
 --
 -- Gives one item per event: the entries it ran, first to last, and their
 -- sends. An atom reads one run record (N goes on after the run, E to the
 -- target's entry). An exception takes the block it cuts whole; the kernel
 -- must then come back to the exception's address (REPORT_RETURNED if not).
--- One walker for now, one state per step.
+--
+-- Processes:
+--   take     events go to WALKERS walkers in rotation;
+--   grant    one rank read and RECORD_PORTS record reads a cycle, oldest first;
+--   walker   walks one event, then waits to give it;
+--   give     holds the token: where execution is after the events given so
+--            far; its walker gives its reports and item, then passes it on.
+-- A walker starts its event once the token comes.
+--
+-- Walker states, per event (S_GO: looking a branch target up):
+--   atoms      S_RUN per atom in a block, [S_GO] S_DONE
+--   exception  S_CUT_SPLIT S_CUT_RUN [S_CUT_AFTER] [S_CUT_OWN] S_DONE
+--   return     [S_GO] S_DONE
 
 entity drain_pipe is
     generic (
         MAX_GROUPS     : positive := 2 ** 14;  -- rank groups of 64 instructions
         MAX_ENTRIES    : positive := 2 ** 17;  -- run records
         MAX_SKIPS      : positive := 8;        -- untracked ranges
+        WALKERS        : positive := 8;        -- events walked at once
+        RECORD_PORTS   : positive := 2;        -- run record reads per cycle
         RANK_LATENCY   : positive := 3;        -- cycles from a rank read to its result
         RECORD_LATENCY : positive := 2         -- the same for a run record
     );
@@ -82,17 +93,10 @@ end entity;
 architecture rtl of drain_pipe is
 
     type state_t is (
-        S_IDLE,
-        S_ATOM, S_ATOM_REC, S_ATOM_NEXT, S_ITEM,
-        S_CUT_RANK, S_CUT_RUN, S_CUT_BOUNDARY, S_CUT_AFTER, S_CUT_OWN, S_CUT_OWN_REC, S_CUT_INSIDE,
-        S_GO, S_GO_DONE, S_RANK, S_RANK_WAIT, S_RANK_DONE, S_REC_WAIT,
-        S_EMIT
+        S_FREE, S_TOKEN, S_GO, S_RUN,
+        S_CUT_SPLIT, S_CUT_RUN, S_CUT_AFTER, S_CUT_OWN,
+        S_DONE
     );
-
-    signal state    : state_t;
-    signal go_ret   : state_t;
-    signal rank_ret : state_t;
-    signal rec_ret  : state_t;
 
     -- Where execution is: an entry, or untracked code at addr
     type spot_t is record
@@ -104,14 +108,7 @@ architecture rtl of drain_pipe is
         addr    : unsigned(31 downto 0);
     end record;
 
-    constant SPOT_NONE : spot_t := (
-        valid   => '0',
-        tracked => '0',
-        k       => (others => '0'),
-        resumed => '0',
-        taken   => (others => '0'),
-        addr    => (others => '0')
-    );
+    constant SPOT_NONE : spot_t := ('0', '0', (others => '0'), '0', (others => '0'), (others => '0'));
 
     function spot_at(k : unsigned(31 downto 0)) return spot_t is
         variable s : spot_t := SPOT_NONE;
@@ -122,83 +119,164 @@ architecture rtl of drain_pipe is
         return s;
     end function;
 
-    -- The block starts before instruction pos of a rank group: its count plus its bits set below
-    function starts_before(bits : std_logic_vector(63 downto 0); count : unsigned(31 downto 0);
-                           pos : unsigned(5 downto 0)) return unsigned is
-        variable n : unsigned(31 downto 0) := count;
+    function spot_untracked(addr : unsigned(31 downto 0)) return spot_t is
+        variable s : spot_t := SPOT_NONE;
     begin
-        for b in 0 to 63 loop
-            if b < to_integer(pos) and bits(b) = '1' then
-                n := n + 1;
-            end if;
-        end loop;
-        return n;
+        s.valid := '1';
+        s.addr  := addr;
+        return s;
     end function;
-
-    function record_length(word : std_logic_vector(16 downto 0)) return unsigned is
-    begin
-        return unsigned(word(5 downto 0));
-    end function;
-
-    function record_sends(word : std_logic_vector(16 downto 0)) return unsigned is
-    begin
-        return unsigned(word(16 downto 6));
-    end function;
-
-    signal ev_kind  : std_logic_vector(2 downto 0);
-    signal ev_count : unsigned(4 downto 0);
-    signal ev_bits  : std_logic_vector(23 downto 0);
-    signal ev_addr  : unsigned(31 downto 0);
-    signal atom_i   : unsigned(4 downto 0);
-
-    signal where : spot_t;
-    signal cut   : spot_t;  -- where the exception being handled found execution
 
     -- After an exception: its address, where execution resumes, and whether it cut a block
-    signal resume_valid  : std_logic;
-    signal resume_addr   : unsigned(31 downto 0);
-    signal resume_spot   : spot_t;
-    signal resume_inside : std_logic;
+    type resume_t is record
+        valid  : std_logic;
+        addr   : unsigned(31 downto 0);
+        spot   : spot_t;
+        inside : std_logic;
+    end record;
 
-    -- The item being built
-    signal it_started : std_logic;
-    signal it_first   : unsigned(31 downto 0);
-    signal it_last    : unsigned(31 downto 0);
-    signal it_sends   : unsigned(31 downto 0);
-    signal it_resumed : std_logic;
+    constant RESUME_NONE : resume_t := ('0', (others => '0'), SPOT_NONE, '0');
+
+    type report_t is record
+        code : std_logic_vector(3 downto 0);
+        addr : unsigned(31 downto 0);
+    end record;
+
+    type reports_t is array (0 to 3) of report_t;
+
+    type walker_t is record
+        state : state_t;
+        asked : std_logic;  -- the read of this state is granted, its answer not in yet
+
+        -- The event
+        kind   : std_logic_vector(2 downto 0);
+        count  : unsigned(4 downto 0);
+        bits   : std_logic_vector(23 downto 0);
+        addr   : unsigned(31 downto 0);
+        atom_i : unsigned(4 downto 0);
+
+        go_target : unsigned(31 downto 0);
+        go_ends   : std_logic;              -- the lookup is the event's last step
+
+        where  : spot_t;
+        cut    : spot_t;  -- where the exception found execution
+        resume : resume_t;
+
+        -- The item
+        it_started : std_logic;
+        it_first   : unsigned(31 downto 0);
+        it_last    : unsigned(31 downto 0);
+        it_sends   : unsigned(31 downto 0);
+        it_resumed : std_logic;
+
+        reports   : reports_t;
+        nreports  : natural range 0 to 4;
+        untracked : unsigned(5 downto 0);
+
+        -- The exception's split and run
+        rk_ok     : std_logic;
+        rk_j      : unsigned(31 downto 0);  -- the entry the exception falls in
+        rk_start  : std_logic;              -- at its start
+        run_sends : unsigned(10 downto 0);  -- the run's, from the cut entry
+        cut_after : unsigned(10 downto 0);  -- the run's after the block the exception falls in
+    end record;
+
+    constant WALKER_FREE : walker_t := (
+        state      => S_FREE,
+        asked      => '0',
+        kind       => (others => '0'),
+        count      => (others => '0'),
+        bits       => (others => '0'),
+        addr       => (others => '0'),
+        atom_i     => (others => '0'),
+        go_target  => (others => '0'),
+        go_ends    => '0',
+        where      => SPOT_NONE,
+        cut        => SPOT_NONE,
+        resume     => RESUME_NONE,
+        it_started => '0',
+        it_first   => (others => '0'),
+        it_last    => (others => '0'),
+        it_sends   => (others => '0'),
+        it_resumed => '0',
+        reports    => (others => ((others => '0'), (others => '0'))),
+        nreports   => 0,
+        untracked  => (others => '0'),
+        rk_ok      => '0',
+        rk_j       => (others => '0'),
+        rk_start   => '0',
+        run_sends  => (others => '0'),
+        cut_after  => (others => '0')
+    );
+
+    type walkers_t is array (0 to WALKERS - 1) of walker_t;
+
+    -- The reads a walker asks for in its state
+    function wants_rank(x : walker_t) return boolean is
+    begin
+        return (x.state = S_GO or x.state = S_CUT_SPLIT) and x.asked = '0';
+    end function;
+
+    function wants_record(x : walker_t) return boolean is
+    begin
+        return (x.state = S_RUN or x.state = S_CUT_RUN or x.state = S_CUT_AFTER or x.state = S_CUT_OWN)
+               and x.asked = '0';
+    end function;
+
+    function record_entry(x : walker_t) return unsigned is
+    begin
+        case x.state is
+            when S_RUN     => return x.where.k;
+            when S_CUT_RUN => return x.cut.k;
+            when S_CUT_AFTER =>
+                if x.rk_start = '1' then
+                    return x.rk_j;
+                end if;
+                return x.rk_j + 1;
+            when others => return x.rk_j;
+        end case;
+    end function;
+
+    signal wk : walkers_t;
+
+    -- take
+    signal turn : natural range 0 to WALKERS - 1;  -- the walker of the next event
+    signal take : std_logic;
+
+    -- grant
+    signal rank_grant : std_logic_vector(WALKERS - 1 downto 0);
+    signal rec_grant  : std_logic_vector(WALKERS - 1 downto 0);
+
+    signal rank_s_valid : std_logic;
+    signal rank_s_tag   : natural range 0 to WALKERS - 1;
+    signal rank_s_addr  : unsigned(31 downto 0);
+    signal rank_s_split : std_logic;
+    signal rank_m_valid : std_logic;
+    signal rank_m_tag   : natural range 0 to WALKERS - 1;
+    signal rank_m_ok    : std_logic;
+    signal rank_m_entry : unsigned(31 downto 0);
+    signal rank_m_start : std_logic;
+
+    signal runs_s_valid : std_logic_vector(RECORD_PORTS - 1 downto 0);
+    signal runs_s_tag   : tag_array_t(0 to RECORD_PORTS - 1);
+    signal runs_s_entry : entry_array_t(0 to RECORD_PORTS - 1);
+    signal runs_m_valid : std_logic_vector(RECORD_PORTS - 1 downto 0);
+    signal runs_m_tag   : tag_array_t(0 to RECORD_PORTS - 1);
+    signal runs_m_run   : run_array_t(0 to RECORD_PORTS - 1);
+
+    signal rank_we, runs_we : std_logic;
+
+    -- give
+    signal tok_at     : natural range 0 to WALKERS - 1;  -- the walker of the next event to give
+    signal tok_where  : spot_t;
+    signal tok_resume : resume_t;
+    signal given      : natural range 0 to 4;            -- its reports given so far
+    signal holder     : walker_t;
+    signal give_rep   : std_logic;                       -- it gives a report
+    signal give_item  : std_logic;                       -- it has an item to give
+    signal give_pass  : std_logic;                       -- it is through: the token moves on
     signal item_flags : std_logic_vector(31 downto 0);
-
-    signal go_target : unsigned(31 downto 0);
-
-    -- A rank read: split (where an exception falls) or lookup (the entry starting there)
-    signal rank_addr  : unsigned(31 downto 0);
-    signal rank_split : std_logic;
-    signal rank_i     : unsigned(29 downto 0);  -- the instruction
-    signal rank_bits  : std_logic_vector(63 downto 0);
-    signal rank_count : unsigned(31 downto 0);
-    signal rk_ok      : std_logic;              -- lookup: a block starts there; split: in range
-    signal rk_j       : unsigned(31 downto 0);  -- the entry starting there, or containing it
-    signal rk_edge    : std_logic;              -- split: on a block boundary
-
-    signal rec_idx   : unsigned(31 downto 0);
-    signal rec_word  : std_logic_vector(16 downto 0);
-    signal rec_len   : unsigned(5 downto 0);
-    signal rec_sends : unsigned(10 downto 0);
-
-    -- The exception's run, from the cut entry
-    signal run_end   : unsigned(31 downto 0);
-    signal run_sends : unsigned(10 downto 0);
-    signal cut_after : unsigned(10 downto 0);  -- the sends of the run after the cut block
-    signal cut_own   : unsigned(10 downto 0);  -- the cut block's own sends
-
-    signal wait_cnt : natural range 0 to 255;
-
-    type bits_array_t is array (natural range <>) of std_logic_vector(63 downto 0);
-    type count_array_t is array (natural range <>) of unsigned(31 downto 0);
-    type run_array_t is array (natural range <>) of std_logic_vector(16 downto 0);
-    signal rank_mem  : bits_array_t(0 to MAX_GROUPS - 1);
-    signal count_mem : count_array_t(0 to MAX_GROUPS - 1);
-    signal run_mem   : run_array_t(0 to MAX_ENTRIES - 1);
+    signal all_free   : std_logic;
 
     -- Untracked ranges (.hbngskip)
     type addr_array_t is array (natural range <>) of unsigned(31 downto 0);
@@ -221,13 +299,6 @@ architecture rtl of drain_pipe is
 
 begin
 
-    s_event_tready <= '1' when state = S_IDLE else '0';
-    m_item_tvalid  <= '1' when state = S_EMIT else '0';
-    item_flags     <= (0 => it_resumed, others => '0');
-    m_item_tdata   <= std_logic_vector(it_first) & std_logic_vector(it_last)
-                      & std_logic_vector(it_sends) & item_flags;
-    o_idle         <= '1' when state = S_IDLE else '0';
-
     o_events          <= events;
     o_items           <= items;
     o_lookups         <= lookups;
@@ -237,395 +308,537 @@ begin
     o_reports         <= reports;
     o_untracked_atoms <= untracked_atoms;
 
-    tables : process(aclk)
+    -- The tables
+
+    rank_we <= i_table_we when i_table_sel = TABLE_RANK_BITS or i_table_sel = TABLE_RANK_COUNTS
+               else '0';
+    runs_we <= i_table_we when i_table_sel = TABLE_RUNS else '0';
+
+    rank : entity work.drain_rank
+        generic map (
+            MAX_GROUPS => MAX_GROUPS,
+            TAGS       => WALKERS,
+            LATENCY    => RANK_LATENCY
+        )
+        port map (
+            aclk        => aclk,
+            i_rank_base => i_rank_base,
+            i_rank_size => i_rank_size,
+            i_entries   => i_entries,
+            i_we        => rank_we,
+            i_sel       => i_table_sel,
+            i_addr      => i_table_addr,
+            i_data      => i_table_data,
+            s_valid     => rank_s_valid,
+            s_tag       => rank_s_tag,
+            s_addr      => rank_s_addr,
+            s_split     => rank_s_split,
+            m_valid     => rank_m_valid,
+            m_tag       => rank_m_tag,
+            m_ok        => rank_m_ok,
+            m_entry     => rank_m_entry,
+            m_start     => rank_m_start
+        );
+
+    runs : entity work.drain_runs
+        generic map (
+            MAX_ENTRIES => MAX_ENTRIES,
+            PORTS       => RECORD_PORTS,
+            TAGS        => WALKERS,
+            LATENCY     => RECORD_LATENCY
+        )
+        port map (
+            aclk    => aclk,
+            i_we    => runs_we,
+            i_addr  => i_table_addr,
+            i_data  => i_table_data(16 downto 0),
+            s_valid => runs_s_valid,
+            s_tag   => runs_s_tag,
+            s_entry => runs_s_entry,
+            m_valid => runs_m_valid,
+            m_tag   => runs_m_tag,
+            m_run   => runs_m_run
+        );
+
+    skips : process(aclk)
     begin
         if rising_edge(aclk) then
-            if i_table_we = '1' then
-                case i_table_sel is
-                    when TABLE_RANK_BITS =>
-                        if i_table_addr < MAX_GROUPS then
-                            rank_mem(to_integer(i_table_addr)) <= i_table_data;
-                        end if;
-                    when TABLE_RANK_COUNTS =>
-                        if i_table_addr < MAX_GROUPS then
-                            count_mem(to_integer(i_table_addr)) <=
-                                unsigned(i_table_data(31 downto 0));
-                        end if;
-                    when TABLE_RUNS =>
-                        if i_table_addr < MAX_ENTRIES then
-                            run_mem(to_integer(i_table_addr)) <= i_table_data(16 downto 0);
-                        end if;
-                    when others =>
-                        null;
-                end case;
+            if aresetn = '0' then
+                skip_lo <= (others => (others => '0'));
+                skip_hi <= (others => (others => '0'));
+            elsif i_skip_we = '1' then
+                skip_lo(i_skip_sel) <= i_skip_lo;
+                skip_hi(i_skip_sel) <= i_skip_hi;
             end if;
         end if;
     end process;
 
-    walk : process(aclk)
-        variable e          : std_logic;
-        variable has_target : boolean;
-        variable diff       : unsigned(31 downto 0);
-        variable i          : unsigned(29 downto 0);
-        variable before     : unsigned(31 downto 0);
-        variable starts     : std_logic;
-        variable last       : unsigned(31 downto 0);
-        variable k, j       : unsigned(31 downto 0);
-        variable addr       : unsigned(31 downto 0);
+    -- take: the next event to the walker whose turn it is, when free
 
-        procedure report_lost(code : std_logic_vector(3 downto 0); addr : unsigned(31 downto 0)) is
-        begin
-            o_report_valid <= '1';
-            o_report_code  <= code;
-            o_report_addr  <= addr;
-            reports        <= sat_inc(reports);
-        end procedure;
+    s_event_tready <= '1' when wk(turn).state = S_FREE else '0';
+    take           <= s_event_tvalid when wk(turn).state = S_FREE else '0';
 
-        procedure call_go(target : unsigned(31 downto 0); ret : state_t) is
-        begin
-            go_target <= target;
-            go_ret    <= ret;
-            state     <= S_GO;
-        end procedure;
-
-        procedure read_rank(addr : unsigned(31 downto 0); split : std_logic; ret : state_t) is
-        begin
-            rank_addr  <= addr;
-            rank_split <= split;
-            rank_ret   <= ret;
-            lookups    <= sat_inc(lookups);
-            state      <= S_RANK;
-        end procedure;
-
-        procedure read_record(idx : unsigned(31 downto 0); ret : state_t) is
-        begin
-            rec_idx  <= idx;
-            rec_ret  <= ret;
-            records  <= sat_inc(records);
-            if idx < MAX_ENTRIES then
-                rec_word <= run_mem(to_integer(idx));
-            else
-                rec_word <= (others => '0');
+    take_events : process(aclk)
+    begin
+        if rising_edge(aclk) then
+            if aresetn = '0' then
+                turn   <= 0;
+                events <= (others => '0');
+            elsif take = '1' then
+                turn   <= (turn + 1) mod WALKERS;
+                events <= sat_inc(events);
             end if;
-            wait_cnt <= RECORD_LATENCY - 1;
-            state    <= S_REC_WAIT;
-        end procedure;
+        end if;
+    end process;
 
-        procedure give_item(first, last : unsigned(31 downto 0); sends : unsigned;
-                            resumed : std_logic) is
+    -- grant: the reads asked for, oldest event first
+
+    grant : process(wk, tok_at)
+        variable w         : natural range 0 to WALKERS - 1;
+        variable x         : walker_t;
+        variable rank_free : boolean;
+        variable ports     : natural range 0 to RECORD_PORTS;
+    begin
+        rank_grant   <= (others => '0');
+        rec_grant    <= (others => '0');
+        rank_s_valid <= '0';
+        rank_s_tag   <= 0;
+        rank_s_addr  <= (others => '0');
+        rank_s_split <= '0';
+        runs_s_valid <= (others => '0');
+        runs_s_tag   <= (others => 0);
+        runs_s_entry <= (others => (others => '0'));
+        rank_free    := true;
+        ports        := 0;
+        for n in 0 to WALKERS - 1 loop
+            w := (tok_at + n) mod WALKERS;
+            x := wk(w);
+            if rank_free and wants_rank(x) then
+                rank_grant(w) <= '1';
+                rank_s_valid  <= '1';
+                rank_s_tag    <= w;
+                if x.state = S_GO then
+                    rank_s_addr <= x.go_target;
+                else
+                    rank_s_addr  <= x.addr;
+                    rank_s_split <= '1';
+                end if;
+                rank_free := false;
+            end if;
+            if wants_record(x) and ports < RECORD_PORTS then
+                rec_grant(w)        <= '1';
+                runs_s_valid(ports) <= '1';
+                runs_s_tag(ports)   <= w;
+                runs_s_entry(ports) <= record_entry(x);
+                ports               := ports + 1;
+            end if;
+        end loop;
+    end process;
+
+    count_reads : process(aclk)
+        variable n : natural range 0 to RECORD_PORTS;
+    begin
+        if rising_edge(aclk) then
+            if aresetn = '0' then
+                lookups <= (others => '0');
+                records <= (others => '0');
+            else
+                if rank_s_valid = '1' then
+                    lookups <= sat_inc(lookups);
+                end if;
+                n := 0;
+                for p in 0 to RECORD_PORTS - 1 loop
+                    if runs_s_valid(p) = '1' then
+                        n := n + 1;
+                    end if;
+                end loop;
+                records <= records + n;
+            end if;
+        end if;
+    end process;
+
+    -- walker: one event at a time
+
+    walk : for w in 0 to WALKERS - 1 generate
+        walker : process(aclk)
+            variable r, v     : walker_t;  -- the walker now, and next
+            variable got_rank : boolean;
+            variable got_run  : boolean;
+            variable run      : run_t;
+            variable e        : std_logic;
+            variable last     : unsigned(31 downto 0);
+            variable k, j     : unsigned(31 downto 0);
+            variable res      : resume_t;
+
+            procedure report_lost(code : std_logic_vector(3 downto 0); addr : unsigned(31 downto 0)) is
+            begin
+                assert v.nreports < 4 report "drain_pipe: more than 4 reports in an event" severity failure;
+                v.reports(v.nreports) := (code, addr);
+                v.nreports            := v.nreports + 1;
+            end procedure;
+
+            -- Into a state that reads
+            procedure read(state : state_t) is
+            begin
+                v.state := state;
+                v.asked := '0';
+            end procedure;
+
+            -- Look target up; ends: the event is through after it
+            procedure go(target : unsigned(31 downto 0); ends : std_logic) is
+            begin
+                v.go_target := target;
+                v.go_ends   := ends;
+                read(S_GO);
+            end procedure;
+
+            procedure give(first, last : unsigned(31 downto 0); sends : unsigned; resumed : std_logic) is
+            begin
+                v.it_started := '1';
+                v.it_first   := first;
+                v.it_last    := last;
+                v.it_sends   := resize(sends, 32);
+                v.it_resumed := resumed;
+                v.state      := S_DONE;
+            end procedure;
+
+            -- The atom atom_i from where: a record in a block, else the remaining atoms at once
+            procedure at_atom is
+            begin
+                if v.where.valid = '1' and v.where.tracked = '1' then
+                    read(S_RUN);
+                else
+                    v.untracked := v.untracked + resize(v.count - v.atom_i, 6);
+                    if v.kind = KIND_BRANCH then
+                        go(v.addr, '1');
+                    else
+                        v.state := S_DONE;
+                    end if;
+                end if;
+            end procedure;
+
+            procedure after_atom is
+            begin
+                if v.atom_i = v.count - 1 then
+                    v.state := S_DONE;
+                else
+                    v.atom_i := v.atom_i + 1;
+                    at_atom;
+                end if;
+            end procedure;
+
+            -- The exception falls inside block rk_j, whose own sends are own
+            procedure cut_inside(own : unsigned(10 downto 0)) is
+            begin
+                v.resume.spot         := spot_at(v.rk_j);
+                v.resume.spot.resumed := '1';
+                v.resume.spot.taken   := resize(own, 16);
+                v.resume.inside       := '1';
+                give(v.cut.k, v.rk_j, v.run_sends - v.cut_after - v.cut.taken(10 downto 0), v.cut.resumed);
+            end procedure;
+
+            procedure cut_own is
+            begin
+                if v.rk_j > v.cut.k then
+                    read(S_CUT_OWN);
+                else
+                    cut_inside(v.run_sends - v.cut_after);
+                end if;
+            end procedure;
+
+            -- The event, from where and resume
+            procedure start is
+            begin
+                case v.kind is
+                    when KIND_BRANCH | KIND_ATOMS =>
+                        if v.count /= 0 then
+                            at_atom;
+                        else  -- back from the kernel, or a sync
+                            res            := v.resume;
+                            v.resume.valid := '0';
+                            if res.valid = '1' and res.addr = v.addr and res.spot.valid = '1' then
+                                v.where := res.spot;
+                                v.state := S_DONE;
+                            else
+                                if res.valid = '1' and res.addr /= v.addr and res.inside = '1' then
+                                    report_lost(REPORT_RETURNED, v.addr);
+                                end if;
+                                go(v.addr, '1');
+                            end if;
+                        end if;
+                    when KIND_EXCEPTION =>
+                        v.cut           := v.where;
+                        v.where         := SPOT_NONE;
+                        v.resume.valid  := '1';
+                        v.resume.addr   := v.addr;
+                        v.resume.inside := '0';
+                        v.resume.spot   := SPOT_NONE;
+                        v.state         := S_DONE;
+                        if v.cut.valid = '1' and v.cut.tracked = '0' then
+                            v.resume.spot := spot_untracked(v.addr);
+                        elsif v.cut.valid = '1' then
+                            read(S_CUT_SPLIT);
+                        end if;
+                    when others =>
+                        v.where        := SPOT_NONE;
+                        v.resume.valid := '0';
+                        v.state        := S_DONE;
+                end case;
+            end procedure;
+
+            procedure fresh is
+            begin
+                v.atom_i     := (others => '0');
+                v.it_started := '0';
+                v.it_sends   := (others => '0');
+                v.nreports   := 0;
+                v.untracked  := (others => '0');
+            end procedure;
+
+            -- From where the token left execution
+            procedure from_token is
+            begin
+                v.resume := tok_resume;
+                v.where  := tok_where;
+                start;
+            end procedure;
         begin
-            it_first   <= first;
-            it_last    <= last;
-            it_sends   <= resize(sends, 32);
-            it_resumed <= resumed;
-            state      <= S_EMIT;
-        end procedure;
+            if rising_edge(aclk) then
+                if aresetn = '0' then
+                    wk(w) <= WALKER_FREE;
+                else
+                    r := wk(w);
+                    v := r;
+
+                    got_rank := r.asked = '1' and rank_m_valid = '1' and rank_m_tag = w;
+                    got_run  := false;
+                    for p in 0 to RECORD_PORTS - 1 loop
+                        if r.asked = '1' and runs_m_valid(p) = '1' and runs_m_tag(p) = w then
+                            got_run := true;
+                            run     := runs_m_run(p);
+                        end if;
+                    end loop;
+                    if rank_grant(w) = '1' or rec_grant(w) = '1' then
+                        v.asked := '1';
+                    end if;
+
+                    if r.atom_i < 24 then
+                        e := r.bits(to_integer(r.atom_i));
+                    else
+                        e := '0';
+                    end if;
+
+                    case r.state is
+
+                        when S_FREE =>
+                            if take = '1' and turn = w then
+                                v.kind  := s_event_tdata(63 downto 61);
+                                v.count := unsigned(s_event_tdata(60 downto 56));
+                                v.bits  := s_event_tdata(55 downto 32);
+                                v.addr  := unsigned(s_event_tdata(31 downto 0));
+                                fresh;
+                                v.state := S_TOKEN;
+                            end if;
+
+                        when S_TOKEN =>
+                            if tok_at = w then
+                                from_token;
+                            end if;
+
+                        when S_GO =>
+                            if got_rank then
+                                if r.go_target = unsigned(OUTSIDE) then
+                                    report_lost(REPORT_LEFT_RANGE, r.go_target);
+                                    v.where := SPOT_NONE;
+                                elsif rank_m_ok = '1' then
+                                    v.where := spot_at(rank_m_entry);
+                                elsif in_skips(r.go_target, skip_lo, skip_hi, i_skip_count) then
+                                    v.where := spot_untracked(r.go_target);
+                                else
+                                    report_lost(REPORT_NOT_A_BLOCK, r.go_target);
+                                    v.where := SPOT_NONE;
+                                end if;
+                                if r.go_ends = '1' then
+                                    v.state := S_DONE;
+                                else
+                                    start;
+                                end if;
+                            end if;
+
+                        -- An atom's run: N goes on after it, E to the branch target
+
+                        when S_RUN =>
+                            if got_run then
+                                k    := r.where.k;
+                                last := k + resize(run.length, 32);
+                                if r.it_started = '0' then
+                                    v.it_started := '1';
+                                    v.it_first   := k;
+                                    v.it_resumed := r.where.resumed;
+                                end if;
+                                v.it_sends := r.it_sends + resize(run.sends, 32) - resize(r.where.taken, 32);
+                                v.it_last  := last;
+                                if e = '0' and last + 1 >= i_entries then
+                                    report_lost(REPORT_OFF_TABLE, last);
+                                    v.where := SPOT_NONE;
+                                    v.state := S_DONE;
+                                elsif e = '0' then
+                                    v.where := spot_at(last + 1);
+                                    after_atom;
+                                elsif r.kind = KIND_BRANCH and r.atom_i = r.count - 1 then
+                                    go(r.addr, '1');
+                                else
+                                    report_lost(REPORT_NO_TARGET, last);
+                                    v.where := SPOT_NONE;
+                                    v.state := S_DONE;
+                                end if;
+                            end if;
+
+                        -- An exception: the block it falls in, then the sends before it
+
+                        when S_CUT_SPLIT =>
+                            if got_rank then
+                                v.rk_ok    := rank_m_ok;
+                                v.rk_j     := rank_m_entry;
+                                v.rk_start := rank_m_start;
+                                read(S_CUT_RUN);
+                            end if;
+
+                        when S_CUT_RUN =>
+                            if got_run then
+                                k           := r.cut.k;
+                                j           := r.rk_j;
+                                last        := k + resize(run.length, 32);
+                                v.run_sends := run.sends;
+                                if r.rk_ok = '1' and r.rk_start = '1'
+                                   and ((k < j and j <= last) or (j = k and r.cut.resumed = '0')) then
+                                    -- on a boundary: blocks k to j - 1 ran
+                                    if j > k then
+                                        read(S_CUT_AFTER);
+                                    else
+                                        v.resume.spot := spot_at(j);
+                                        v.state       := S_DONE;
+                                    end if;
+                                elsif r.rk_ok = '1' and r.rk_start = '0' and k <= j and j <= last then
+                                    -- inside block j: it runs to its end
+                                    if j < last then
+                                        read(S_CUT_AFTER);
+                                    else
+                                        v.cut_after := (others => '0');
+                                        cut_own;
+                                    end if;
+                                else
+                                    report_lost(REPORT_PAST_BLOCK, r.addr);
+                                    v.resume.valid := '0';
+                                    v.state        := S_DONE;
+                                end if;
+                            end if;
+
+                        when S_CUT_AFTER =>
+                            if got_run then
+                                v.cut_after := run.sends;
+                                if r.rk_start = '1' then
+                                    v.resume.spot := spot_at(r.rk_j);
+                                    give(r.cut.k, r.rk_j - 1, r.run_sends - run.sends - r.cut.taken(10 downto 0),
+                                         r.cut.resumed);
+                                else
+                                    cut_own;
+                                end if;
+                            end if;
+
+                        when S_CUT_OWN =>
+                            if got_run then
+                                cut_inside(run.sends - r.cut_after);
+                            end if;
+
+                        -- Walked: give
+
+                        when S_DONE =>
+                            if tok_at = w and give_pass = '1' then
+                                v.state := S_FREE;
+                            end if;
+
+                    end case;
+
+                    wk(w) <= v;
+                end if;
+            end if;
+        end process;
+    end generate;
+
+    -- give: the token holder's reports, one a cycle, then its item
+
+    holder    <= wk(tok_at);
+    give_rep  <= '1' when holder.state = S_DONE and given < holder.nreports else '0';
+    give_item <= '1' when holder.state = S_DONE and give_rep = '0' and holder.it_started = '1' else '0';
+    give_pass <= '1' when holder.state = S_DONE and give_rep = '0'
+                          and (give_item = '0' or m_item_tready = '1') else '0';
+
+    m_item_tvalid <= give_item;
+    item_flags    <= (0 => holder.it_resumed, others => '0');
+    m_item_tdata  <= std_logic_vector(holder.it_first) & std_logic_vector(holder.it_last)
+                     & std_logic_vector(holder.it_sends) & item_flags;
+
+    free : process(wk)
+        variable f : std_logic;
+    begin
+        f := '1';
+        for w in 0 to WALKERS - 1 loop
+            if wk(w).state /= S_FREE then
+                f := '0';
+            end if;
+        end loop;
+        all_free <= f;
+    end process;
+
+    o_idle <= all_free;
+
+    give_items : process(aclk)
+        variable rep : report_t;
     begin
         if rising_edge(aclk) then
             o_report_valid <= '0';
-
             if aresetn = '0' then
-                state           <= S_IDLE;
-                go_ret          <= S_IDLE;
-                rank_ret        <= S_IDLE;
-                rec_ret         <= S_IDLE;
-                where           <= SPOT_NONE;
-                cut             <= SPOT_NONE;
-                resume_valid    <= '0';
-                resume_spot     <= SPOT_NONE;
-                resume_inside   <= '0';
-                it_started      <= '0';
-                skip_lo         <= (others => (others => '0'));
-                skip_hi         <= (others => (others => '0'));
-                events          <= (others => '0');
+                tok_at          <= 0;
+                tok_where       <= SPOT_NONE;
+                tok_resume      <= RESUME_NONE;
+                given           <= 0;
                 items           <= (others => '0');
-                lookups         <= (others => '0');
-                records         <= (others => '0');
+                reports         <= (others => '0');
                 item_stall      <= (others => '0');
                 busy            <= (others => '0');
-                reports         <= (others => '0');
                 untracked_atoms <= (others => '0');
             else
-                if i_skip_we = '1' then
-                    skip_lo(i_skip_sel) <= i_skip_lo;
-                    skip_hi(i_skip_sel) <= i_skip_hi;
-                end if;
-                if state /= S_IDLE then
+                if all_free = '0' then
                     busy <= sat_inc(busy);
                 end if;
-
-                if atom_i < 24 then
-                    e := ev_bits(to_integer(atom_i));
-                else
-                    e := '0';
+                if give_item = '1' and m_item_tready = '0' then
+                    item_stall <= sat_inc(item_stall);
                 end if;
-                has_target := ev_kind = KIND_BRANCH and atom_i = ev_count - 1;
 
-                case state is
+                if give_rep = '1' then
+                    rep            := holder.reports(given);
+                    o_report_valid <= '1';
+                    o_report_code  <= rep.code;
+                    o_report_addr  <= rep.addr;
+                    reports        <= sat_inc(reports);
+                    given          <= given + 1;
+                end if;
 
-                    when S_IDLE =>
-                        addr := unsigned(s_event_tdata(31 downto 0));
-                        if s_event_tvalid = '1' then
-                            events     <= sat_inc(events);
-                            ev_kind    <= s_event_tdata(63 downto 61);
-                            ev_count   <= unsigned(s_event_tdata(60 downto 56));
-                            ev_bits    <= s_event_tdata(55 downto 32);
-                            ev_addr    <= addr;
-                            atom_i     <= (others => '0');
-                            it_started <= '0';
-                            it_sends   <= (others => '0');
-                            case s_event_tdata(63 downto 61) is
-                                when KIND_BRANCH | KIND_ATOMS =>
-                                    if unsigned(s_event_tdata(60 downto 56)) /= 0 then
-                                        state <= S_ATOM;
-                                    elsif s_event_tdata(63 downto 61) = KIND_BRANCH then
-                                        resume_valid <= '0';
-                                        if resume_valid = '1' and resume_addr = addr
-                                           and resume_spot.valid = '1' then
-                                            where <= resume_spot;
-                                        else
-                                            if resume_valid = '1' and resume_addr /= addr
-                                               and resume_inside = '1' then
-                                                report_lost(REPORT_RETURNED, addr);
-                                            end if;
-                                            call_go(addr, S_IDLE);
-                                        end if;
-                                    end if;
-                                when KIND_EXCEPTION =>
-                                    where         <= SPOT_NONE;
-                                    resume_valid  <= '1';
-                                    resume_addr   <= addr;
-                                    resume_inside <= '0';
-                                    if where.valid = '0' then
-                                        resume_spot <= SPOT_NONE;
-                                    elsif where.tracked = '0' then
-                                        resume_spot       <= SPOT_NONE;
-                                        resume_spot.valid <= '1';
-                                        resume_spot.addr  <= addr;
-                                    else
-                                        cut <= where;
-                                        read_rank(addr, '1', S_CUT_RANK);
-                                    end if;
-                                when others =>
-                                    where        <= SPOT_NONE;
-                                    resume_valid <= '0';
-                            end case;
-                        end if;
-
-                    -- Atoms
-
-                    when S_ATOM =>
-                        if where.valid = '0' or where.tracked = '0' then
-                            untracked_atoms <= sat_inc(untracked_atoms);
-                            if has_target then
-                                call_go(ev_addr, S_ATOM_NEXT);
-                            else
-                                state <= S_ATOM_NEXT;
-                            end if;
-                        else
-                            read_record(where.k, S_ATOM_REC);
-                        end if;
-
-                    when S_ATOM_REC =>
-                        if it_started = '0' then
-                            it_started <= '1';
-                            it_first   <= where.k;
-                            it_resumed <= where.resumed;
-                            it_sends   <= resize(rec_sends, 32) - resize(where.taken, 32);
-                        else
-                            it_sends <= it_sends + resize(rec_sends, 32) - resize(where.taken, 32);
-                        end if;
-                        last    := where.k + resize(rec_len, 32);
-                        it_last <= last;
-                        if e = '0' then
-                            if last + 1 >= i_entries then
-                                report_lost(REPORT_OFF_TABLE, last);
-                                where <= SPOT_NONE;
-                                state <= S_ITEM;
-                            else
-                                where <= spot_at(last + 1);
-                                state <= S_ATOM_NEXT;
-                            end if;
-                        elsif has_target then
-                            call_go(ev_addr, S_ATOM_NEXT);
-                        else
-                            report_lost(REPORT_NO_TARGET, last);
-                            where <= SPOT_NONE;
-                            state <= S_ITEM;
-                        end if;
-
-                    when S_ATOM_NEXT =>
-                        if atom_i = ev_count - 1 then
-                            state <= S_ITEM;
-                        else
-                            atom_i <= atom_i + 1;
-                            state  <= S_ATOM;
-                        end if;
-
-                    when S_ITEM =>
-                        if it_started = '1' then
-                            state <= S_EMIT;
-                        else
-                            state <= S_IDLE;
-                        end if;
-
-                    -- Exceptions
-
-                    when S_CUT_RANK =>
-                        read_record(cut.k, S_CUT_RUN);
-
-                    when S_CUT_RUN =>
-                        k         := cut.k;
-                        j         := rk_j;
-                        last      := k + resize(rec_len, 32);
-                        run_end   <= last;
-                        run_sends <= rec_sends;
-                        if rk_ok = '1' and rk_edge = '1'
-                           and ((k < j and j <= last) or (j = k and cut.resumed = '0')) then
-                            if j > k then
-                                read_record(j, S_CUT_BOUNDARY);
-                            else
-                                resume_spot <= spot_at(j);
-                                state       <= S_IDLE;
-                            end if;
-                        elsif rk_ok = '1' and rk_edge = '0' and k <= j and j <= last then
-                            if j < last then
-                                read_record(j + 1, S_CUT_AFTER);
-                            else
-                                cut_after <= (others => '0');
-                                state     <= S_CUT_OWN;
-                            end if;
-                        else
-                            report_lost(REPORT_PAST_BLOCK, ev_addr);
-                            resume_valid <= '0';
-                            state        <= S_IDLE;
-                        end if;
-
-                    when S_CUT_BOUNDARY =>
-                        resume_spot <= spot_at(rk_j);
-                        give_item(cut.k, rk_j - 1, run_sends - rec_sends - cut.taken(10 downto 0),
-                                  cut.resumed);
-
-                    when S_CUT_AFTER =>
-                        cut_after <= rec_sends;
-                        state     <= S_CUT_OWN;
-
-                    when S_CUT_OWN =>
-                        if rk_j > cut.k then
-                            read_record(rk_j, S_CUT_OWN_REC);
-                        else
-                            cut_own <= run_sends - cut_after;
-                            state   <= S_CUT_INSIDE;
-                        end if;
-
-                    when S_CUT_OWN_REC =>
-                        cut_own <= rec_sends - cut_after;
-                        state   <= S_CUT_INSIDE;
-
-                    when S_CUT_INSIDE =>
-                        resume_spot         <= spot_at(rk_j);
-                        resume_spot.resumed <= '1';
-                        resume_spot.taken   <= resize(cut_own, 16);
-                        resume_inside       <= '1';
-                        give_item(cut.k, rk_j, run_sends - cut_after - cut.taken(10 downto 0),
-                                  cut.resumed);
-
-                    -- go(go_target)
-
-                    when S_GO =>
-                        if go_target = unsigned(OUTSIDE) then
-                            lookups <= sat_inc(lookups);
-                            report_lost(REPORT_LEFT_RANGE, go_target);
-                            where <= SPOT_NONE;
-                            state <= go_ret;
-                        else
-                            read_rank(go_target, '0', S_GO_DONE);
-                        end if;
-
-                    when S_GO_DONE =>
-                        if rk_ok = '1' then
-                            where <= spot_at(rk_j);
-                        elsif in_skips(go_target, skip_lo, skip_hi, i_skip_count) then
-                            where       <= SPOT_NONE;
-                            where.valid <= '1';
-                            where.addr  <= go_target;
-                        else
-                            report_lost(REPORT_NOT_A_BLOCK, go_target);
-                            where <= SPOT_NONE;
-                        end if;
-                        state <= go_ret;
-
-                    -- Rank reads
-
-                    when S_RANK =>
-                        diff   := rank_addr - i_rank_base;
-                        i      := diff(31 downto 2);
-                        rank_i <= i;
-                        rk_ok  <= '0';
-                        if diff(1 downto 0) /= "00" or i > i_rank_size
-                           or (rank_split = '0' and i = i_rank_size) then
-                            state <= rank_ret;
-                        elsif i = i_rank_size then
-                            rk_ok   <= '1';
-                            rk_j    <= i_entries;
-                            rk_edge <= '1';
-                            state   <= rank_ret;
-                        else
-                            if i(29 downto 6) < MAX_GROUPS then
-                                rank_bits  <= rank_mem(to_integer(i(29 downto 6)));
-                                rank_count <= count_mem(to_integer(i(29 downto 6)));
-                            else
-                                rank_bits  <= (others => '0');
-                                rank_count <= (others => '0');
-                            end if;
-                            wait_cnt <= RANK_LATENCY - 1;
-                            state    <= S_RANK_WAIT;
-                        end if;
-
-                    when S_RANK_WAIT =>
-                        if wait_cnt = 0 then
-                            state <= S_RANK_DONE;
-                        else
-                            wait_cnt <= wait_cnt - 1;
-                        end if;
-
-                    when S_RANK_DONE =>
-                        before := starts_before(rank_bits, rank_count, rank_i(5 downto 0));
-                        starts := rank_bits(to_integer(rank_i(5 downto 0)));
-                        if rank_split = '1' then
-                            rk_ok   <= '1';
-                            rk_edge <= starts;
-                            if starts = '1' then
-                                rk_j <= before;
-                            else
-                                rk_j <= before - 1;
-                            end if;
-                        else
-                            rk_ok <= starts;
-                            rk_j  <= before;
-                        end if;
-                        state <= rank_ret;
-
-                    when S_REC_WAIT =>
-                        if wait_cnt = 0 then
-                            rec_len   <= record_length(rec_word);
-                            rec_sends <= record_sends(rec_word);
-                            state     <= rec_ret;
-                        else
-                            wait_cnt <= wait_cnt - 1;
-                        end if;
-
-                    -- The item out
-
-                    when S_EMIT =>
-                        if m_item_tready = '1' then
-                            items <= sat_inc(items);
-                            state <= S_IDLE;
-                        else
-                            item_stall <= sat_inc(item_stall);
-                        end if;
-
-                end case;
+                if give_pass = '1' then
+                    if give_item = '1' then
+                        items <= sat_inc(items);
+                    end if;
+                    if untracked_atoms + holder.untracked < untracked_atoms then
+                        untracked_atoms <= (others => '1');
+                    else
+                        untracked_atoms <= untracked_atoms + holder.untracked;
+                    end if;
+                    tok_where  <= holder.where;
+                    tok_resume <= holder.resume;
+                    tok_at     <= (tok_at + 1) mod WALKERS;
+                    given      <= 0;
+                end if;
             end if;
         end if;
     end process;

@@ -32,6 +32,8 @@ entity drain_tb is
         -- pipe
         MAX_GROUPS     : positive := 2 ** 12;
         MAX_ENTRIES    : positive := 2 ** 14;
+        WALKERS        : positive := 8;
+        RECORD_PORTS   : positive := 2;
         RANK_LATENCY   : positive := 3;
         RECORD_LATENCY : positive := 2
     );
@@ -212,6 +214,8 @@ begin
                 MAX_GROUPS     => MAX_GROUPS,
                 MAX_ENTRIES    => MAX_ENTRIES,
                 MAX_SKIPS      => MAX_SKIPS,
+                WALKERS        => WALKERS,
+                RECORD_PORTS   => RECORD_PORTS,
                 RANK_LATENCY   => RANK_LATENCY,
                 RECORD_LATENCY => RECORD_LATENCY
             )

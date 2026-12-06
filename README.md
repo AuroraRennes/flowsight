@@ -48,7 +48,8 @@ The drain follows the compactor's events through the HBNG tables and accounts fo
 sends, the front end of the coprocessor alone. There are two: `drain_seq`, the sequential baseline,
 walks the block table block by block and takes the sends; `drain_pipe` walks two small tables the
 post-link step builds (the rank map and one run record per entry) and gives one item per event, the
-range of entries it ran and their sends (headers of `rtl/flowsight/drain/drain_seq.vhd` and
+range of entries it ran and their sends, walking `WALKERS` events at once (8 by default) on the
+tables held by `drain_rank` and `drain_runs` (headers of `rtl/flowsight/drain/drain_seq.vhd` and
 `drain_pipe.vhd`). `drain_tb` runs one of them (`DUT`, `seq` by default) on the cases listed in
 `sim/data/drain_cases.txt` and checks it against InSight's model of it:
 
