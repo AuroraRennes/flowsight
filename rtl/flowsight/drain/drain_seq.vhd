@@ -4,14 +4,15 @@ use ieee.numeric_std.all;
 
 use work.drain_pkg.all;
 
--- Drain
+-- Sequential drain
 --
 -- Follows the compactor's events block by block through the HBNG block table
 -- and takes each block's sends from the send FIFO, without doing anything with
 -- them: the front end of the coprocessor alone, to measure how fast it can go
 -- and where it falls behind. It does what InSight's model of it does
--- (insight/drain/drain.py), one step per state, and its testbench checks that
--- the two agree.
+-- (insight/drain/sequential.py), one step per state, and its testbench checks
+-- that the two agree. It is the baseline the pipelined drain (drain_pipe) is
+-- measured against.
 --
 -- Table memory: 32-bit words on byte addresses, through an AXI4 read channel
 -- cut down to one beat. One read is in flight at a time: entering a block
@@ -21,7 +22,7 @@ use work.drain_pkg.all;
 -- The work knob (i_work_cycles) spends that many more cycles on each block
 -- entered, standing for the work of the coprocessor's back end.
 
-entity drain is
+entity drain_seq is
     generic (
         CACHE_LINES : positive := 256;  -- target cache lines, a power of two
         STACK_DEPTH : positive := 4;    -- signal handlers nested
@@ -90,7 +91,7 @@ entity drain is
     );
 end entity;
 
-architecture rtl of drain is
+architecture rtl of drain_seq is
 
     constant LINE_BITS : natural := clog2(CACHE_LINES);
 

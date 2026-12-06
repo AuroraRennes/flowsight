@@ -136,7 +136,7 @@ begin
 
     aclk <= not aclk after CLK_PERIOD / 2 when not done;
 
-    dut : entity work.drain
+    dut : entity work.drain_seq
         generic map (
             CACHE_LINES => CACHE_LINES,
             STACK_DEPTH => 4,
