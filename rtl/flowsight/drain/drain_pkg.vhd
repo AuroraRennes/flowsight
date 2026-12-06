@@ -44,6 +44,8 @@ package drain_pkg is
     constant REPORT_OFF_TABLE   : std_logic_vector(3 downto 0) := x"4";  -- execution continued after the last entry
     constant REPORT_NO_TARGET   : std_logic_vector(3 downto 0) := x"5";  -- an E atom without a target
     constant REPORT_STACK_FULL  : std_logic_vector(3 downto 0) := x"6";  -- a signal nested deeper than the stack
+    -- drain_pipe: the kernel returned elsewhere than where it cut a block, which then never ends
+    constant REPORT_RETURNED    : std_logic_vector(3 downto 0) := x"7";
 
     -- Where execution is: an entry and the next of its instructions to run, or untracked code
     type position_t is record
@@ -76,6 +78,17 @@ package drain_pkg is
     -- Where send si's index is in its entry: the byte offset, whose bits 17:2 select the word and
     -- bit 1 the half
     function send_byte(si : unsigned(15 downto 0)) return unsigned;
+
+    -- The pipelined drain's tables (.hbngrank, .hbngruns), written by the PS:
+    --   rank bits: one bit per instruction from the rank's base, set where a block starts, 64 to a
+    --     group;
+    --   rank counts: for each group, the block starts before it;
+    --   runs: for each entry, the entries after it up to the end of its run (the next entry
+    --     ending in a waypoint) in bits 5:0, and the sends of those entries, its own included, in
+    --     bits 16:6.
+    constant TABLE_RANK_BITS   : std_logic_vector(1 downto 0) := "00";
+    constant TABLE_RANK_COUNTS : std_logic_vector(1 downto 0) := "01";
+    constant TABLE_RUNS        : std_logic_vector(1 downto 0) := "10";
 
     -- c + 1, held at its maximum
     function sat_inc(c : unsigned) return unsigned;
