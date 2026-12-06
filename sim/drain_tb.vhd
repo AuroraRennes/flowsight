@@ -12,12 +12,15 @@ use work.drain_pkg.all;
 --   config, events          the table's layout and the events, for both
 --   mem, visits, sends,     seq: the table image, the blocks entered, the
 --   expect                  sends taken, the expected counters
---   pipe, rank, counts,     pipe: the counts, the two tables, the items
---   runs, items
+--   pipe, rank, counts,     pipe: the counts, the two tables, the items and
+--   runs, items, reports    reports
 --
--- Checks the walk (seq: blocks and sends; pipe: items) and the counters
--- against the expected ones, and that the drain never stalls STUCK_CYCLES
--- cycles. Prints the cycles per event of each case.
+-- Checks the walk (seq: blocks and sends; pipe: items and reports) and the
+-- counters against the expected ones, and that the drain never stalls
+-- STUCK_CYCLES cycles. Prints the cycles per event of each case.
+--
+-- SEND_GAPS, EVENT_GAPS and ITEM_GAPS hold back the sends, the events and the
+-- item ready on some cycles, to cover the drain's waits.
 
 entity drain_tb is
     generic (
@@ -28,6 +31,8 @@ entity drain_tb is
         WORK_CYCLES  : natural  := 0;
         CACHE_LINES  : positive := 256;
         SEND_GAPS    : boolean  := false;
+        EVENT_GAPS   : boolean  := false;   -- 0, 4, 8 or 12 idle cycles after each event
+        ITEM_GAPS    : boolean  := false;   -- pipe: item ready low one cycle in three
         STUCK_CYCLES : positive := 100000;
         -- pipe
         MAX_GROUPS     : positive := 2 ** 12;
@@ -94,6 +99,7 @@ architecture Simulation of drain_tb is
     signal table_data  : std_logic_vector(63 downto 0) := (others => '0');
     signal item_tdata  : std_logic_vector(127 downto 0);
     signal item_tvalid : std_logic;
+    signal item_tready : std_logic := '1';
     signal items, records, item_stall : unsigned(31 downto 0);
 
     type mem_t is array (0 to MEM_WORDS - 1) of std_logic_vector(31 downto 0);
@@ -239,7 +245,7 @@ begin
                 s_event_tready    => event_tready,
                 m_item_tdata      => item_tdata,
                 m_item_tvalid     => item_tvalid,
-                m_item_tready     => '1',
+                m_item_tready     => item_tready,
                 o_report_valid    => report_valid,
                 o_report_code     => report_code,
                 o_report_addr     => report_addr,
@@ -304,6 +310,19 @@ begin
             send_tvalid <= '0';
         else
             send_tvalid <= aresetn;
+        end if;
+    end process;
+
+    -- Item ready, low one cycle in three with ITEM_GAPS
+    item_ready : process
+        variable cycle : natural := 0;
+    begin
+        wait until rising_edge(aclk);
+        cycle := cycle + 1;
+        if ITEM_GAPS and cycle mod 3 = 0 then
+            item_tready <= '0';
+        else
+            item_tready <= '1';
         end if;
     end process;
 
@@ -451,6 +470,13 @@ begin
                 end loop;
                 nevents := nevents + 1;
                 exit when waited = STUCK_CYCLES;
+                if EVENT_GAPS then
+                    event_tvalid <= '0';
+                    for i in 1 to 4 * (nevents mod 4) loop
+                        wait until rising_edge(aclk);
+                        cycles := cycles + 1;
+                    end loop;
+                end if;
             end loop;
             file_close(f);
             event_tvalid <= '0';
@@ -603,9 +629,12 @@ begin
         monitor : process
             file cases_file : text;
             file items_f    : text;
+            file reports_f  : text;
             variable prefix : line;
             variable w128   : std_logic_vector(127 downto 0);
+            variable w64    : std_logic_vector(63 downto 0);
             variable nitem  : natural;
+            variable nrep   : natural;
             variable errors : natural := 0;
 
             procedure fail(message : string) is
@@ -622,11 +651,13 @@ begin
                 exit when prefix = null;
                 wait on case_start;
                 file_open(items_f, prefix.all & ".items.hex", read_mode);
+                file_open(reports_f, prefix.all & ".reports.hex", read_mode);
                 nitem := 0;
+                nrep  := 0;
                 loop
                     wait until rising_edge(aclk) or case_end'event;
                     exit when case_end'event;
-                    if item_tvalid = '1' then
+                    if item_tvalid = '1' and item_tready = '1' then
                         if endfile(items_f) then
                             fail("an extra item, " & to_hstring(item_tdata));
                         else
@@ -639,14 +670,27 @@ begin
                         nitem := nitem + 1;
                     end if;
                     if report_valid = '1' then
-                        report "drain_tb: " & prefix.all & ": report " & to_hstring(report_code)
-                            & " at " & hex(report_addr);
+                        if endfile(reports_f) then
+                            fail("an extra report, " & to_hstring(report_code) & " at " & hex(report_addr));
+                        else
+                            read_word(reports_f, w64);
+                            if report_code /= w64(35 downto 32) or report_addr /= unsigned(w64(31 downto 0)) then
+                                fail("report " & integer'image(nrep) & " " & to_hstring(report_code) & " at "
+                                     & hex(report_addr) & ", the model's " & to_hstring(w64(35 downto 32))
+                                     & " at " & to_hstring(w64(31 downto 0)));
+                            end if;
+                        end if;
+                        nrep := nrep + 1;
                     end if;
                 end loop;
                 if not endfile(items_f) then
                     fail("the walk stopped after " & integer'image(nitem) & " items, the model has more");
                 end if;
+                if not endfile(reports_f) then
+                    fail("the walk stopped after " & integer'image(nrep) & " reports, the model has more");
+                end if;
                 file_close(items_f);
+                file_close(reports_f);
                 mon_errors <= errors;
                 case_ack <= not case_ack;
             end loop;
