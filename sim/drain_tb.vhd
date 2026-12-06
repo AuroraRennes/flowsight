@@ -7,8 +7,8 @@ use work.drain_pkg.all;
 
 -- drain testbench (VHDL-2008)
 --
--- Runs the drain on the cases listed in CASES, one prefix per line ('#' starts a comment), each
--- written by InSight (insight/drain/testbench.py) as <prefix>.<name>.hex:
+-- Runs a drain (DUT "seq": drain_seq) on the cases listed in CASES, one prefix per line ('#'
+-- starts a comment), each written by InSight (insight/drain/testbench.py) as <prefix>.<name>.hex:
 --   config  the table's size, the index's offset and record count, the untracked ranges
 --   mem     the table then the index, loaded at address 0 of the memory model
 --   events  the compactor's events, fed as fast as the drain takes them
@@ -26,6 +26,7 @@ use work.drain_pkg.all;
 
 entity drain_tb is
     generic (
+        DUT          : string   := "seq";     -- the drain under test
         CASES        : string   := "drain_cases.txt";
         MEM_WORDS    : positive := 2 ** 19;   -- 2 MB of table and index
         MEM_LATENCY  : positive := 4;
@@ -136,58 +137,62 @@ begin
 
     aclk <= not aclk after CLK_PERIOD / 2 when not done;
 
-    dut : entity work.drain_seq
-        generic map (
-            CACHE_LINES => CACHE_LINES,
-            STACK_DEPTH => 4,
-            MAX_SKIPS   => MAX_SKIPS
-        )
-        port map (
-            aclk              => aclk,
-            aresetn           => aresetn,
-            i_table_base      => (others => '0'),
-            i_table_size      => table_size,
-            i_index_base      => index_base,
-            i_index_count     => index_count,
-            i_work_cycles     => to_unsigned(WORK_CYCLES, 8),
-            i_skip_we         => skip_we,
-            i_skip_sel        => skip_sel,
-            i_skip_lo         => skip_lo,
-            i_skip_hi         => skip_hi,
-            i_skip_count      => skip_count,
-            s_event_tdata     => event_tdata,
-            s_event_tvalid    => event_tvalid,
-            s_event_tready    => event_tready,
-            s_send_tdata      => send_tdata,
-            s_send_tvalid     => send_tvalid,
-            s_send_tready     => send_tready,
-            m_mem_araddr      => mem_araddr,
-            m_mem_arvalid     => mem_arvalid,
-            m_mem_arready     => mem_arready,
-            m_mem_rdata       => mem_rdata,
-            m_mem_rvalid      => mem_rvalid,
-            o_visit_valid     => visit_valid,
-            o_visit_addr      => visit_addr,
-            o_send_valid      => send_valid,
-            o_send_addr       => send_addr,
-            o_send_data       => send_data,
-            o_report_valid    => report_valid,
-            o_report_code     => report_code,
-            o_report_addr     => report_addr,
-            o_idle            => idle,
-            o_events          => events,
-            o_blocks          => blocks,
-            o_sends           => sends,
-            o_lookups         => lookups,
-            o_cache_hits      => cache_hits,
-            o_mem_reads       => mem_reads,
-            o_mem_wait_cycles => mem_wait,
-            o_send_stall      => send_stall,
-            o_busy_cycles     => busy,
-            o_reports         => reports,
-            o_signals         => signals,
-            o_untracked_atoms => untracked_atoms
-        );
+    assert DUT = "seq" report "drain_tb: DUT is seq" severity failure;
+
+    seq_dut : if DUT = "seq" generate
+        dut : entity work.drain_seq
+            generic map (
+                CACHE_LINES => CACHE_LINES,
+                STACK_DEPTH => 4,
+                MAX_SKIPS   => MAX_SKIPS
+            )
+            port map (
+                aclk              => aclk,
+                aresetn           => aresetn,
+                i_table_base      => (others => '0'),
+                i_table_size      => table_size,
+                i_index_base      => index_base,
+                i_index_count     => index_count,
+                i_work_cycles     => to_unsigned(WORK_CYCLES, 8),
+                i_skip_we         => skip_we,
+                i_skip_sel        => skip_sel,
+                i_skip_lo         => skip_lo,
+                i_skip_hi         => skip_hi,
+                i_skip_count      => skip_count,
+                s_event_tdata     => event_tdata,
+                s_event_tvalid    => event_tvalid,
+                s_event_tready    => event_tready,
+                s_send_tdata      => send_tdata,
+                s_send_tvalid     => send_tvalid,
+                s_send_tready     => send_tready,
+                m_mem_araddr      => mem_araddr,
+                m_mem_arvalid     => mem_arvalid,
+                m_mem_arready     => mem_arready,
+                m_mem_rdata       => mem_rdata,
+                m_mem_rvalid      => mem_rvalid,
+                o_visit_valid     => visit_valid,
+                o_visit_addr      => visit_addr,
+                o_send_valid      => send_valid,
+                o_send_addr       => send_addr,
+                o_send_data       => send_data,
+                o_report_valid    => report_valid,
+                o_report_code     => report_code,
+                o_report_addr     => report_addr,
+                o_idle            => idle,
+                o_events          => events,
+                o_blocks          => blocks,
+                o_sends           => sends,
+                o_lookups         => lookups,
+                o_cache_hits      => cache_hits,
+                o_mem_reads       => mem_reads,
+                o_mem_wait_cycles => mem_wait,
+                o_send_stall      => send_stall,
+                o_busy_cycles     => busy,
+                o_reports         => reports,
+                o_signals         => signals,
+                o_untracked_atoms => untracked_atoms
+            );
+    end generate;
 
     -- Table memory: one read at a time, answered MEM_LATENCY cycles after it is taken
     memory : process
@@ -386,83 +391,85 @@ begin
         std.env.finish;
     end process;
 
-    -- Checks the walk against the model's, as it comes out
-    monitor : process
-        file cases_file : text;
-        file visits_f   : text;
-        file sends_f    : text;
-        variable prefix : line;
-        variable w32    : std_logic_vector(31 downto 0);
-        variable nvisit : natural;
-        variable nsend  : natural;
-        variable errors : natural := 0;
+    -- seq: checks the walk against the model's, as it comes out
+    seq_monitor : if DUT = "seq" generate
+        monitor : process
+            file cases_file : text;
+            file visits_f   : text;
+            file sends_f    : text;
+            variable prefix : line;
+            variable w32    : std_logic_vector(31 downto 0);
+            variable nvisit : natural;
+            variable nsend  : natural;
+            variable errors : natural := 0;
 
-        procedure fail(message : string) is
+            procedure fail(message : string) is
+            begin
+                if errors < 20 then
+                    report "drain_tb: " & prefix.all & ": " & message severity error;
+                end if;
+                errors := errors + 1;
+            end procedure;
         begin
-            if errors < 20 then
-                report "drain_tb: " & prefix.all & ": " & message severity error;
-            end if;
-            errors := errors + 1;
-        end procedure;
-    begin
-        file_open(cases_file, CASES, read_mode);
-        loop
-            next_case(cases_file, prefix);
-            exit when prefix = null;
-            wait on case_start;
-            file_open(visits_f, prefix.all & ".visits.hex", read_mode);
-            file_open(sends_f, prefix.all & ".sends.hex", read_mode);
-            nvisit := 0;
-            nsend  := 0;
+            file_open(cases_file, CASES, read_mode);
             loop
-                wait until rising_edge(aclk) or case_end'event;
-                exit when case_end'event;
-                if visit_valid = '1' then
-                    if endfile(visits_f) then
-                        fail("an extra visit, to " & hex(visit_addr));
-                    else
-                        read_word(visits_f, w32);
-                        if visit_addr /= unsigned(w32) then
-                            fail("visit " & integer'image(nvisit) & " to " & hex(visit_addr)
-                                 & ", the model's to " & to_hstring(w32));
+                next_case(cases_file, prefix);
+                exit when prefix = null;
+                wait on case_start;
+                file_open(visits_f, prefix.all & ".visits.hex", read_mode);
+                file_open(sends_f, prefix.all & ".sends.hex", read_mode);
+                nvisit := 0;
+                nsend  := 0;
+                loop
+                    wait until rising_edge(aclk) or case_end'event;
+                    exit when case_end'event;
+                    if visit_valid = '1' then
+                        if endfile(visits_f) then
+                            fail("an extra visit, to " & hex(visit_addr));
+                        else
+                            read_word(visits_f, w32);
+                            if visit_addr /= unsigned(w32) then
+                                fail("visit " & integer'image(nvisit) & " to " & hex(visit_addr)
+                                     & ", the model's to " & to_hstring(w32));
+                            end if;
                         end if;
+                        nvisit := nvisit + 1;
                     end if;
-                    nvisit := nvisit + 1;
-                end if;
-                if send_valid = '1' then
-                    if endfile(sends_f) then
-                        fail("an extra send, at " & hex(send_addr));
-                    else
-                        read_word(sends_f, w32);
-                        if send_addr /= unsigned(w32) then
-                            fail("send " & integer'image(nsend) & " at " & hex(send_addr)
-                                 & ", the model's at " & to_hstring(w32));
+                    if send_valid = '1' then
+                        if endfile(sends_f) then
+                            fail("an extra send, at " & hex(send_addr));
+                        else
+                            read_word(sends_f, w32);
+                            if send_addr /= unsigned(w32) then
+                                fail("send " & integer'image(nsend) & " at " & hex(send_addr)
+                                     & ", the model's at " & to_hstring(w32));
+                            end if;
                         end if;
+                        if unsigned(send_data) /= nsend then
+                            fail("send " & integer'image(nsend) & " popped the FIFO's "
+                                 & integer'image(to_integer(unsigned(send_data))));
+                        end if;
+                        nsend := nsend + 1;
                     end if;
-                    if unsigned(send_data) /= nsend then
-                        fail("send " & integer'image(nsend) & " popped the FIFO's "
-                             & integer'image(to_integer(unsigned(send_data))));
+                    if report_valid = '1' then
+                        report "drain_tb: " & prefix.all & ": report " & to_hstring(report_code)
+                            & " at " & hex(report_addr);
                     end if;
-                    nsend := nsend + 1;
+                end loop;
+                if not endfile(visits_f) then
+                    fail("the walk stopped after " & integer'image(nvisit) & " visits, the model has more");
                 end if;
-                if report_valid = '1' then
-                    report "drain_tb: " & prefix.all & ": report " & to_hstring(report_code)
-                        & " at " & hex(report_addr);
+                if not endfile(sends_f) then
+                    fail("the walk stopped after " & integer'image(nsend) & " sends, the model has more");
                 end if;
+                file_close(visits_f);
+                file_close(sends_f);
+                mon_errors <= errors;
+                case_ack <= not case_ack;
             end loop;
-            if not endfile(visits_f) then
-                fail("the walk stopped after " & integer'image(nvisit) & " visits, the model has more");
-            end if;
-            if not endfile(sends_f) then
-                fail("the walk stopped after " & integer'image(nsend) & " sends, the model has more");
-            end if;
-            file_close(visits_f);
-            file_close(sends_f);
-            mon_errors <= errors;
-            case_ack <= not case_ack;
-        end loop;
-        file_close(cases_file);
-        wait;
-    end process;
+            file_close(cases_file);
+            wait;
+        end process;
+    end generate;
 
 end architecture;
