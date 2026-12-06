@@ -8,8 +8,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from insight.annotations.framing import Entry
-from insight.drain.drain import Table
 from insight.drain.events import OUTSIDE, Event, Kind
+from insight.drain.table import Table
 from insight.drain.testbench import write
 
 
