@@ -22,12 +22,15 @@ use work.drain_pkg.all;
 --   walker   walks one event, then waits to give it;
 --   give     holds the token: where execution is after the events given so
 --            far; its walker gives its reports and item, then passes it on.
--- A walker starts its event once the token comes.
+-- A walker waits for the token before starting, except after a branch's E:
+-- it starts at once at that target, which the branch leaves for it to look
+-- up. If the walk before stopped short of the target, it walks again.
 --
--- Walker states, per event (S_GO: looking a branch target up):
---   atoms      S_RUN per atom in a block, [S_GO] S_DONE
---   exception  S_CUT_SPLIT S_CUT_RUN [S_CUT_AFTER] [S_CUT_OWN] S_DONE
---   return     [S_GO] S_DONE
+-- Walker states, per event (S_GO when a target is still to look up; an event
+-- taken from the token first looks up the one the branch before it left):
+--   atoms      [S_GO] S_RUN per atom in a block, S_DONE
+--   exception  [S_GO] S_CUT_SPLIT S_CUT_RUN [S_CUT_AFTER] [S_CUT_OWN] S_DONE
+--   return     [S_GO] [S_GO] S_DONE (the second for the return's own target)
 
 entity drain_pipe is
     generic (
@@ -98,17 +101,20 @@ architecture rtl of drain_pipe is
         S_DONE
     );
 
-    -- Where execution is: an entry, or untracked code at addr
+    -- Where execution is: an entry, untracked code at addr, or a branch to addr not looked up yet
     type spot_t is record
-        valid   : std_logic;
-        tracked : std_logic;
-        k       : unsigned(31 downto 0);
-        resumed : std_logic;              -- an exception cut the entry, the item before took it
-        taken   : unsigned(15 downto 0);  -- the entry's own sends, when resumed
-        addr    : unsigned(31 downto 0);
+        valid    : std_logic;
+        tracked  : std_logic;
+        k        : unsigned(31 downto 0);
+        resumed  : std_logic;              -- an exception cut the entry, the item before took it
+        taken    : unsigned(15 downto 0);  -- the entry's own sends, when resumed
+        addr     : unsigned(31 downto 0);
+        owed     : std_logic;              -- the lookup of addr is still to do
+        resolved : std_logic;              -- addr looked up while waiting for an event
     end record;
 
-    constant SPOT_NONE : spot_t := ('0', '0', (others => '0'), '0', (others => '0'), (others => '0'));
+    constant SPOT_NONE : spot_t := ('0', '0', (others => '0'), '0', (others => '0'), (others => '0'),
+                                    '0', '0');
 
     function spot_at(k : unsigned(31 downto 0)) return spot_t is
         variable s : spot_t := SPOT_NONE;
@@ -124,6 +130,14 @@ architecture rtl of drain_pipe is
     begin
         s.valid := '1';
         s.addr  := addr;
+        return s;
+    end function;
+
+    function spot_owed(addr : unsigned(31 downto 0)) return spot_t is
+        variable s : spot_t := SPOT_NONE;
+    begin
+        s.owed := '1';
+        s.addr := addr;
         return s;
     end function;
 
@@ -154,6 +168,12 @@ architecture rtl of drain_pipe is
         bits   : std_logic_vector(23 downto 0);
         addr   : unsigned(31 downto 0);
         atom_i : unsigned(4 downto 0);
+
+        early     : std_logic;              -- started at the branch target, before the token
+        early_rep : natural range 0 to 4;   -- reports of that target's lookup
+        target    : unsigned(31 downto 0);  -- that target, or the one looked up with no event
+        carried   : std_logic;              -- started from the token
+        idle_go   : std_logic;              -- no event: looking up the target the token owes
 
         go_target : unsigned(31 downto 0);
         go_ends   : std_logic;              -- the lookup is the event's last step
@@ -189,6 +209,11 @@ architecture rtl of drain_pipe is
         bits       => (others => '0'),
         addr       => (others => '0'),
         atom_i     => (others => '0'),
+        early      => '0',
+        early_rep  => 0,
+        target     => (others => '0'),
+        carried    => '0',
+        idle_go    => '0',
         go_target  => (others => '0'),
         go_ends    => '0',
         where      => SPOT_NONE,
@@ -210,6 +235,20 @@ architecture rtl of drain_pipe is
     );
 
     type walkers_t is array (0 to WALKERS - 1) of walker_t;
+
+    -- The event walks atoms
+    function walks(data : std_logic_vector(63 downto 0)) return boolean is
+    begin
+        return (data(63 downto 61) = KIND_BRANCH or data(63 downto 61) = KIND_ATOMS)
+               and data(60 downto 56) /= "00000";
+    end function;
+
+    -- Its atoms end with an E: the next event can start at its target
+    function ends_taken(data : std_logic_vector(63 downto 0)) return boolean is
+        variable n : natural := to_integer(unsigned(data(60 downto 56)));
+    begin
+        return data(63 downto 61) = KIND_BRANCH and n > 0 and n <= 24 and data(31 + n) = '1';
+    end function;
 
     -- The reads a walker asks for in its state
     function wants_rank(x : walker_t) return boolean is
@@ -237,11 +276,29 @@ architecture rtl of drain_pipe is
         end case;
     end function;
 
+    -- The early start was right: the walk before ended at the branch target
+    function early_right(x : walker_t; tok : spot_t) return boolean is
+    begin
+        return x.early = '0' or ((tok.owed = '1' or tok.resolved = '1') and tok.addr = x.target);
+    end function;
+
+    -- Reports already given: the target looked up with no event reported then
+    function early_skip(x : walker_t; tok : spot_t) return natural is
+    begin
+        if x.early = '1' and tok.resolved = '1' then
+            return x.early_rep;
+        end if;
+        return 0;
+    end function;
+
     signal wk : walkers_t;
 
     -- take
-    signal turn : natural range 0 to WALKERS - 1;  -- the walker of the next event
-    signal take : std_logic;
+    signal turn        : natural range 0 to WALKERS - 1;  -- the walker of the next event
+    signal next_early  : std_logic;                       -- the next event may start at once
+    signal next_target : unsigned(31 downto 0);           -- at the target of the last one
+    signal take        : std_logic;
+    signal take_early  : std_logic;
 
     -- grant
     signal rank_grant : std_logic_vector(WALKERS - 1 downto 0);
@@ -272,6 +329,7 @@ architecture rtl of drain_pipe is
     signal tok_resume : resume_t;
     signal given      : natural range 0 to 4;            -- its reports given so far
     signal holder     : walker_t;
+    signal give_redo  : std_logic;                       -- its early start was wrong
     signal give_rep   : std_logic;                       -- it gives a report
     signal give_item  : std_logic;                       -- it has an item to give
     signal give_pass  : std_logic;                       -- it is through: the token moves on
@@ -377,23 +435,32 @@ begin
 
     s_event_tready <= '1' when wk(turn).state = S_FREE else '0';
     take           <= s_event_tvalid when wk(turn).state = S_FREE else '0';
+    take_early     <= take and next_early when walks(s_event_tdata) else '0';
 
     take_events : process(aclk)
     begin
         if rising_edge(aclk) then
             if aresetn = '0' then
-                turn   <= 0;
-                events <= (others => '0');
+                turn        <= 0;
+                next_early  <= '0';
+                next_target <= (others => '0');
+                events      <= (others => '0');
             elsif take = '1' then
-                turn   <= (turn + 1) mod WALKERS;
-                events <= sat_inc(events);
+                turn        <= (turn + 1) mod WALKERS;
+                next_target <= unsigned(s_event_tdata(31 downto 0));
+                events      <= sat_inc(events);
+                if ends_taken(s_event_tdata) then
+                    next_early <= '1';
+                else
+                    next_early <= '0';
+                end if;
             end if;
         end if;
     end process;
 
-    -- grant: the reads asked for, oldest event first
+    -- grant: the reads asked for, oldest event first; an early event asks as it is taken
 
-    grant : process(wk, tok_at)
+    grant : process(wk, tok_at, take_early, turn, next_target)
         variable w         : natural range 0 to WALKERS - 1;
         variable x         : walker_t;
         variable rank_free : boolean;
@@ -424,6 +491,12 @@ begin
                     rank_s_split <= '1';
                 end if;
                 rank_free := false;
+            elsif rank_free and take_early = '1' and w = turn then
+                rank_grant(w) <= '1';
+                rank_s_valid  <= '1';
+                rank_s_tag    <= w;
+                rank_s_addr   <= next_target;
+                rank_free     := false;
             end if;
             if wants_record(x) and ports < RECORD_PORTS then
                 rec_grant(w)        <= '1';
@@ -510,10 +583,9 @@ begin
                 else
                     v.untracked := v.untracked + resize(v.count - v.atom_i, 6);
                     if v.kind = KIND_BRANCH then
-                        go(v.addr, '1');
-                    else
-                        v.state := S_DONE;
+                        v.where := spot_owed(v.addr);
                     end if;
+                    v.state := S_DONE;
                 end if;
             end procedure;
 
@@ -593,14 +665,24 @@ begin
                 v.it_sends   := (others => '0');
                 v.nreports   := 0;
                 v.untracked  := (others => '0');
+                v.early      := '0';
+                v.early_rep  := 0;
+                v.carried    := '0';
+                v.idle_go    := '0';
             end procedure;
 
             -- From where the token left execution
             procedure from_token is
             begin
-                v.resume := tok_resume;
-                v.where  := tok_where;
-                start;
+                v.carried        := '1';
+                v.resume         := tok_resume;
+                v.where          := tok_where;
+                v.where.resolved := '0';
+                if tok_where.owed = '1' then
+                    go(tok_where.addr, '0');
+                else
+                    start;
+                end if;
             end procedure;
         begin
             if rising_edge(aclk) then
@@ -637,7 +719,19 @@ begin
                                 v.bits  := s_event_tdata(55 downto 32);
                                 v.addr  := unsigned(s_event_tdata(31 downto 0));
                                 fresh;
-                                v.state := S_TOKEN;
+                                if take_early = '1' then
+                                    v.early  := '1';
+                                    v.target := next_target;
+                                    go(next_target, '0');
+                                    v.asked  := rank_grant(w);
+                                else
+                                    v.state := S_TOKEN;
+                                end if;
+                            elsif tok_at = w and s_event_tvalid = '0' and tok_where.owed = '1' then
+                                fresh;
+                                v.idle_go := '1';
+                                v.target  := tok_where.addr;
+                                go(tok_where.addr, '1');
                             end if;
 
                         when S_TOKEN =>
@@ -657,6 +751,9 @@ begin
                                 else
                                     report_lost(REPORT_NOT_A_BLOCK, r.go_target);
                                     v.where := SPOT_NONE;
+                                end if;
+                                if r.early = '1' then
+                                    v.early_rep := v.nreports;
                                 end if;
                                 if r.go_ends = '1' then
                                     v.state := S_DONE;
@@ -686,7 +783,8 @@ begin
                                     v.where := spot_at(last + 1);
                                     after_atom;
                                 elsif r.kind = KIND_BRANCH and r.atom_i = r.count - 1 then
-                                    go(r.addr, '1');
+                                    v.where := spot_owed(r.addr);
+                                    after_atom;
                                 else
                                     report_lost(REPORT_NO_TARGET, last);
                                     v.where := SPOT_NONE;
@@ -751,10 +849,13 @@ begin
                                 cut_inside(run.sends - r.cut_after);
                             end if;
 
-                        -- Walked: give
+                        -- Walked: give, or with a wrong early start, walk again
 
                         when S_DONE =>
-                            if tok_at = w and give_pass = '1' then
+                            if tok_at = w and give_redo = '1' then
+                                fresh;
+                                from_token;
+                            elsif tok_at = w and give_pass = '1' then
                                 v.state := S_FREE;
                             end if;
 
@@ -769,9 +870,12 @@ begin
     -- give: the token holder's reports, one a cycle, then its item
 
     holder    <= wk(tok_at);
-    give_rep  <= '1' when holder.state = S_DONE and given < holder.nreports else '0';
-    give_item <= '1' when holder.state = S_DONE and give_rep = '0' and holder.it_started = '1' else '0';
-    give_pass <= '1' when holder.state = S_DONE and give_rep = '0'
+    give_redo <= '1' when holder.state = S_DONE and not early_right(holder, tok_where) else '0';
+    give_rep  <= '1' when holder.state = S_DONE and early_right(holder, tok_where)
+                          and given + early_skip(holder, tok_where) < holder.nreports else '0';
+    give_item <= '1' when holder.state = S_DONE and early_right(holder, tok_where) and give_rep = '0'
+                          and holder.it_started = '1' and holder.idle_go = '0' else '0';
+    give_pass <= '1' when holder.state = S_DONE and early_right(holder, tok_where) and give_rep = '0'
                           and (give_item = '0' or m_item_tready = '1') else '0';
 
     m_item_tvalid <= give_item;
@@ -791,7 +895,7 @@ begin
         all_free <= f;
     end process;
 
-    o_idle <= all_free;
+    o_idle <= all_free and not tok_where.owed;
 
     give_items : process(aclk)
         variable rep : report_t;
@@ -817,7 +921,7 @@ begin
                 end if;
 
                 if give_rep = '1' then
-                    rep            := holder.reports(given);
+                    rep            := holder.reports(given + early_skip(holder, tok_where));
                     o_report_valid <= '1';
                     o_report_code  <= rep.code;
                     o_report_addr  <= rep.addr;
@@ -834,10 +938,19 @@ begin
                     else
                         untracked_atoms <= untracked_atoms + holder.untracked;
                     end if;
-                    tok_where  <= holder.where;
-                    tok_resume <= holder.resume;
-                    tok_at     <= (tok_at + 1) mod WALKERS;
-                    given      <= 0;
+                    tok_where          <= holder.where;
+                    tok_where.resolved <= '0';
+                    if holder.idle_go = '1' then
+                        -- no event: the token keeps its place, its target now looked up
+                        tok_where.resolved <= '1';
+                        tok_where.addr     <= holder.target;
+                    else
+                        tok_at <= (tok_at + 1) mod WALKERS;
+                    end if;
+                    if holder.carried = '1' then
+                        tok_resume <= holder.resume;
+                    end if;
+                    given <= 0;
                 end if;
             end if;
         end if;
