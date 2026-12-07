@@ -942,6 +942,7 @@ begin
 
                         when S_DONE =>  -- the walker is the holder: its own state, not the holder's mux
                             if tok_at = w and gives_redo(r, tok_where) then
+                                report "drain_pipe: early start wrong, walking again" severity note;
                                 fresh;
                                 v.state := S_TOKEN;
                             elsif tok_at = w and gives_pass(r, tok_where, given, m_item_tready) then

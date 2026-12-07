@@ -114,6 +114,23 @@ CASES = {
             branch("E", G),
         ],
     ),
+    "drain_redo": (
+        table(PROGRAM, [(0x10000, 0x10008)]),
+        [
+            # an E before the last atom has no target: the event after, started early at G, walks again
+            at(F),
+            branch("EE", G),
+            branch("E", NORETURN),
+            # off the end of the table before the last atom's E: the same
+            at(STOP),
+            branch("NE", F),
+            branch("E", LOOP),
+            # an untracked branch still ends at its target: the early start holds
+            at(0x10000),
+            branch("E", F),
+            branch("E", LOOP),
+        ],
+    ),
     "drain_sends": (
         table(SENDS, []),
         [at(0x8000), *[branch("NE", 0x8000)] * 3, exception(0x800C), at(0x800C), branch("NE", 0x8000)],
