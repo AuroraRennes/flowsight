@@ -162,6 +162,17 @@ architecture rtl of drain_pipe is
         state : state_t;
         asked : std_logic;  -- the read of this state is granted, its answer not in yet
 
+        -- The read the walker wants, registered from its state for grant
+        want_rank  : std_logic;
+        want_rec   : std_logic;
+        rank_addr  : unsigned(31 downto 0);
+        rank_split : std_logic;
+        rec_entry  : unsigned(31 downto 0);
+
+        -- From where.k a cycle late, ready before its record comes: S_RUN adds once
+        next_k : unsigned(31 downto 0);  -- where.k + 1
+        room   : signed(32 downto 0);    -- the entries after where.k
+
         -- The event
         kind   : std_logic_vector(2 downto 0);
         count  : unsigned(4 downto 0);
@@ -204,6 +215,13 @@ architecture rtl of drain_pipe is
     constant WALKER_FREE : walker_t := (
         state      => S_FREE,
         asked      => '0',
+        want_rank  => '0',
+        want_rec   => '0',
+        rank_addr  => (others => '0'),
+        rank_split => '0',
+        rec_entry  => (others => '0'),
+        next_k     => (others => '0'),
+        room       => (others => '0'),
         kind       => (others => '0'),
         count      => (others => '0'),
         bits       => (others => '0'),
@@ -289,6 +307,58 @@ architecture rtl of drain_pipe is
             return x.early_rep;
         end if;
         return 0;
+    end function;
+
+    -- What the token's walker x does, with given of its reports given: walk again (its early
+    -- start was wrong), give a report, give its item, or pass the token on
+    function gives_redo(x : walker_t; tok : spot_t) return boolean is
+    begin
+        return x.state = S_DONE and not early_right(x, tok);
+    end function;
+
+    function gives_rep(x : walker_t; tok : spot_t; given : natural) return boolean is
+    begin
+        return x.state = S_DONE and early_right(x, tok) and given + early_skip(x, tok) < x.nreports;
+    end function;
+
+    function gives_item(x : walker_t; tok : spot_t; given : natural) return boolean is
+    begin
+        return x.state = S_DONE and early_right(x, tok) and not gives_rep(x, tok, given)
+               and x.it_started = '1' and x.idle_go = '0';
+    end function;
+
+    function gives_pass(x : walker_t; tok : spot_t; given : natural; ready : std_logic) return boolean is
+    begin
+        return x.state = S_DONE and early_right(x, tok) and not gives_rep(x, tok, given)
+               and (not gives_item(x, tok, given) or ready = '1');
+    end function;
+
+    -- The first bit set at or after from, else the first set below it
+    function first_from(x : std_logic_vector; from : natural) return std_logic_vector is
+        variable all_x : unsigned(x'length - 1 downto 0) := unsigned(x);
+        variable hi    : unsigned(x'length - 1 downto 0) := unsigned(x);
+    begin
+        for b in hi'range loop
+            if b < from then
+                hi(b) := '0';
+            end if;
+        end loop;
+        if hi /= 0 then
+            return std_logic_vector(hi and not (hi - 1));
+        end if;
+        return std_logic_vector(all_x and not (all_x - 1));
+    end function;
+
+    -- The bit set in a one-hot vector
+    function index_of(x : std_logic_vector) return natural is
+        variable n : unsigned(7 downto 0) := (others => '0');
+    begin
+        for b in x'range loop
+            if x(b) = '1' then
+                n := n or to_unsigned(b, 8);
+            end if;
+        end loop;
+        return to_integer(n);
     end function;
 
     signal wk : walkers_t;
@@ -460,54 +530,64 @@ begin
         end if;
     end process;
 
-    -- grant: the reads asked for, oldest event first; an early event asks as it is taken
+    -- grant: the reads asked for, oldest event first: the token's walker, then on in rotation.
+    -- An early event, younger than all others, asks as it is taken.
 
     grant : process(wk, tok_at, take_early, turn, next_target)
-        variable w         : natural range 0 to WALKERS - 1;
-        variable x         : walker_t;
-        variable rank_free : boolean;
-        variable ports     : natural range 0 to RECORD_PORTS;
+        variable want_rank : std_logic_vector(WALKERS - 1 downto 0);
+        variable want_rec  : std_logic_vector(WALKERS - 1 downto 0);
+        variable g, recs   : std_logic_vector(WALKERS - 1 downto 0);
+        variable addr      : unsigned(31 downto 0);
+        variable split     : std_logic;
+        variable entry     : unsigned(31 downto 0);
     begin
-        rank_grant   <= (others => '0');
-        rec_grant    <= (others => '0');
-        rank_s_valid <= '0';
-        rank_s_tag   <= 0;
-        rank_s_addr  <= (others => '0');
-        rank_s_split <= '0';
-        runs_s_valid <= (others => '0');
-        runs_s_tag   <= (others => 0);
-        runs_s_entry <= (others => (others => '0'));
-        rank_free    := true;
-        ports        := 0;
-        for n in 0 to WALKERS - 1 loop
-            w := (tok_at + n) mod WALKERS;
-            x := wk(w);
-            if rank_free and wants_rank(x) then
-                rank_grant(w) <= '1';
-                rank_s_valid  <= '1';
-                rank_s_tag    <= w;
-                if x.state = S_GO then
-                    rank_s_addr <= x.go_target;
-                else
-                    rank_s_addr  <= x.addr;
-                    rank_s_split <= '1';
-                end if;
-                rank_free := false;
-            elsif rank_free and take_early = '1' and w = turn then
-                rank_grant(w) <= '1';
-                rank_s_valid  <= '1';
-                rank_s_tag    <= w;
-                rank_s_addr   <= next_target;
-                rank_free     := false;
-            end if;
-            if wants_record(x) and ports < RECORD_PORTS then
-                rec_grant(w)        <= '1';
-                runs_s_valid(ports) <= '1';
-                runs_s_tag(ports)   <= w;
-                runs_s_entry(ports) <= record_entry(x);
-                ports               := ports + 1;
+        for w in 0 to WALKERS - 1 loop
+            want_rank(w) := wk(w).want_rank;
+            want_rec(w)  := wk(w).want_rec;
+        end loop;
+
+        g     := first_from(want_rank, tok_at);
+        addr  := (others => '0');
+        split := '0';
+        for w in 0 to WALKERS - 1 loop
+            if g(w) = '1' then
+                addr  := addr or wk(w).rank_addr;
+                split := split or wk(w).rank_split;
             end if;
         end loop;
+        if want_rank /= (want_rank'range => '0') then
+            rank_grant   <= g;
+            rank_s_valid <= '1';
+            rank_s_tag   <= index_of(g);
+            rank_s_addr  <= addr;
+            rank_s_split <= split;
+        else
+            rank_grant       <= (others => '0');
+            rank_grant(turn) <= take_early;
+            rank_s_valid     <= take_early;
+            rank_s_tag       <= turn;
+            rank_s_addr      <= next_target;
+            rank_s_split     <= '0';
+        end if;
+
+        recs := (others => '0');
+        for p in 0 to RECORD_PORTS - 1 loop
+            g     := first_from(want_rec and not recs, tok_at);
+            recs  := recs or g;
+            entry := (others => '0');
+            for w in 0 to WALKERS - 1 loop
+                if g(w) = '1' then
+                    entry := entry or wk(w).rec_entry;
+                end if;
+            end loop;
+            runs_s_valid(p) <= '0';
+            if g /= (g'range => '0') then
+                runs_s_valid(p) <= '1';
+            end if;
+            runs_s_tag(p)   <= index_of(g);
+            runs_s_entry(p) <= entry;
+        end loop;
+        rec_grant <= recs;
     end process;
 
     count_reads : process(aclk)
@@ -547,6 +627,7 @@ begin
             variable e        : std_logic;
             variable last     : unsigned(31 downto 0);
             variable k, j     : unsigned(31 downto 0);
+            variable beyond   : unsigned(31 downto 0);  -- the entry after a run
             variable res      : resume_t;
 
             procedure report_lost(code : std_logic_vector(3 downto 0); addr : unsigned(31 downto 0)) is
@@ -718,14 +799,14 @@ begin
 
                     case r.state is
 
-                        when S_FREE =>
-                            if take = '1' and turn = w then
+                        when S_FREE =>  -- free: take is s_event_tvalid
+                            if s_event_tvalid = '1' and turn = w then
                                 v.kind  := s_event_tdata(63 downto 61);
                                 v.count := unsigned(s_event_tdata(60 downto 56));
                                 v.bits  := s_event_tdata(55 downto 32);
                                 v.addr  := unsigned(s_event_tdata(31 downto 0));
                                 fresh;
-                                if take_early = '1' then
+                                if next_early = '1' and walks(s_event_tdata) then
                                     v.early  := '1';
                                     v.target := next_target;
                                     go(next_target, '0');
@@ -774,6 +855,7 @@ begin
                             if got_run then
                                 k    := r.where.k;
                                 last := k + resize(run.length, 32);
+                                beyond := r.next_k + resize(run.length, 32);  -- last + 1
                                 if r.it_started = '0' then
                                     v.it_started := '1';
                                     v.it_first   := k;
@@ -781,12 +863,13 @@ begin
                                 end if;
                                 v.it_sends := r.it_sends + resize(run.sends, 32) - resize(r.where.taken, 32);
                                 v.it_last  := last;
-                                if e = '0' and last + 1 >= i_entries then
+                                if e = '0' and resize(signed('0' & run.length), 33) >= r.room then
+                                    -- last + 1 >= i_entries
                                     report_lost(REPORT_OFF_TABLE, last);
                                     v.where := SPOT_NONE;
                                     v.state := S_DONE;
                                 elsif e = '0' then
-                                    v.where := spot_at(last + 1);
+                                    v.where := spot_at(beyond);
                                     after_atom;
                                 elsif r.kind = KIND_BRANCH and r.atom_i = r.count - 1 then
                                     v.where := spot_owed(r.addr);
@@ -857,15 +940,66 @@ begin
 
                         -- Walked: give, or with a wrong early start, walk again
 
-                        when S_DONE =>
-                            if tok_at = w and give_redo = '1' then
+                        when S_DONE =>  -- the walker is the holder: its own state, not the holder's mux
+                            if tok_at = w and gives_redo(r, tok_where) then
                                 fresh;
-                                from_token;
-                            elsif tok_at = w and give_pass = '1' then
+                                v.state := S_TOKEN;
+                            elsif tok_at = w and gives_pass(r, tok_where, given, m_item_tready) then
                                 v.state := S_FREE;
                             end if;
 
                     end case;
+
+                    -- The read of the next state
+                    v.want_rank  := '0';
+                    v.want_rec   := '0';
+                    v.rank_split := '0';
+                    if wants_rank(v) then
+                        v.want_rank := '1';
+                    end if;
+                    if wants_record(v) then
+                        v.want_rec := '1';
+                    end if;
+                    if v.state /= S_GO then
+                        v.rank_split := '1';
+                    end if;
+                    -- Chosen from the state left, not the one entered: only registers on the way
+                    case r.state is
+                        when S_FREE =>
+                            if s_event_tvalid = '1' and turn = w then
+                                v.rank_addr := next_target;
+                            else
+                                v.rank_addr := tok_where.addr;
+                            end if;
+                        when S_TOKEN =>
+                            if tok_where.owed = '1' then
+                                v.rank_addr := tok_where.addr;
+                            else
+                                v.rank_addr := r.addr;
+                            end if;
+                        when S_GO =>
+                            if got_rank then
+                                v.rank_addr := r.addr;
+                            end if;
+                        when others =>
+                            null;
+                    end case;
+                    case r.state is
+                        when S_RUN =>
+                            if got_run then
+                                v.rec_entry := r.next_k + resize(run.length, 32);
+                            end if;
+                        when S_GO =>
+                            v.rec_entry := rank_m_entry;
+                        when S_TOKEN =>
+                            v.rec_entry := tok_where.k;
+                        when others =>
+                            v.rec_entry := record_entry(v);
+                    end case;
+
+                    -- A record comes at least 2 cycles after where.k is set
+                    v.next_k := r.where.k + 1;
+                    v.room   := signed('0' & i_entries) - signed('0' & r.where.k) - 1;
 
                     wk(w) <= v;
                 end if;
@@ -876,13 +1010,10 @@ begin
     -- give: the token holder's reports, one a cycle, then its item
 
     holder    <= wk(tok_at);
-    give_redo <= '1' when holder.state = S_DONE and not early_right(holder, tok_where) else '0';
-    give_rep  <= '1' when holder.state = S_DONE and early_right(holder, tok_where)
-                          and given + early_skip(holder, tok_where) < holder.nreports else '0';
-    give_item <= '1' when holder.state = S_DONE and early_right(holder, tok_where) and give_rep = '0'
-                          and holder.it_started = '1' and holder.idle_go = '0' else '0';
-    give_pass <= '1' when holder.state = S_DONE and early_right(holder, tok_where) and give_rep = '0'
-                          and (give_item = '0' or m_item_tready = '1') else '0';
+    give_redo <= '1' when gives_redo(holder, tok_where) else '0';
+    give_rep  <= '1' when gives_rep(holder, tok_where, given) else '0';
+    give_item <= '1' when gives_item(holder, tok_where, given) else '0';
+    give_pass <= '1' when gives_pass(holder, tok_where, given, m_item_tready) else '0';
 
     m_item_tvalid <= give_item;
     item_flags    <= (0 => holder.it_resumed, others => '0');
