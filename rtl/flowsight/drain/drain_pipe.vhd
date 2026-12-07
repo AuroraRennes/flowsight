@@ -40,7 +40,7 @@ entity drain_pipe is
         WALKERS        : positive := 8;        -- events walked at once
         RECORD_PORTS   : positive := 2;        -- run record reads per cycle
         RANK_LATENCY   : positive := 3;        -- cycles from a rank read to its result
-        RECORD_LATENCY : positive := 2         -- the same for a run record
+        RECORD_LATENCY : positive := 3         -- the same for a run record
     );
     port (
         aclk    : in  std_logic;
@@ -319,6 +319,7 @@ architecture rtl of drain_pipe is
     signal runs_s_entry : entry_array_t(0 to RECORD_PORTS - 1);
     signal runs_m_valid : std_logic_vector(RECORD_PORTS - 1 downto 0);
     signal runs_m_tag   : tag_array_t(0 to RECORD_PORTS - 1);
+    signal runs_m_hit   : std_logic_vector(RECORD_PORTS * WALKERS - 1 downto 0);
     signal runs_m_run   : run_array_t(0 to RECORD_PORTS - 1);
 
     signal rank_we, runs_we : std_logic;
@@ -415,6 +416,7 @@ begin
             s_entry => runs_s_entry,
             m_valid => runs_m_valid,
             m_tag   => runs_m_tag,
+            m_hit   => runs_m_hit,
             m_run   => runs_m_run
         );
 
@@ -699,7 +701,7 @@ begin
                     got_rank := r.asked = '1' and rank_m_valid = '1' and rank_m_tag = w;
                     got_run  := false;
                     for p in 0 to RECORD_PORTS - 1 loop
-                        if r.asked = '1' and runs_m_valid(p) = '1' and runs_m_tag(p) = w then
+                        if r.asked = '1' and runs_m_hit(p * WALKERS + w) = '1' then
                             got_run := true;
                             run     := runs_m_run(p);
                         end if;

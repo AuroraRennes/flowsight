@@ -40,7 +40,7 @@ entity drain_tb is
         WALKERS        : positive := 8;
         RECORD_PORTS   : positive := 2;
         RANK_LATENCY   : positive := 3;
-        RECORD_LATENCY : positive := 2
+        RECORD_LATENCY : positive := 3
     );
 end entity;
 
