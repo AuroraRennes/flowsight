@@ -22,7 +22,7 @@ use work.drain_pkg.all;
 --            RECORD_PORTS record reads a cycle, the unit's first;
 --   walker   walks one event's atoms, then waits to give it;
 --   token    the token unit: holds where execution is after the events given
---            so far, looks up the target it owes, gives each walker's reports
+--            so far, looks up the target it owes, gives each walker's report
 --            and item in order, and does the events that wait for it anyway
 --            (exceptions, returns from the kernel, the other kinds).
 -- A walker waits for the token before starting, except after a branch's E:
@@ -164,8 +164,6 @@ architecture rtl of drain_pipe is
         addr : unsigned(31 downto 0);
     end record;
 
-    type reports_t is array (0 to 3) of report_t;
-
     type walker_t is record
         state : state_t;
         asked : std_logic;  -- the read of this state is granted, its answer not in yet
@@ -185,7 +183,7 @@ architecture rtl of drain_pipe is
         last_atom : std_logic;                      -- it is the last
 
         early     : std_logic;              -- started at the branch target, before the token
-        early_rep : natural range 0 to 4;   -- reports of that target's lookup
+        early_rep : std_logic;              -- that target's lookup gave the report
         target    : unsigned(31 downto 0);  -- that target
 
         where : spot_t;
@@ -197,8 +195,8 @@ architecture rtl of drain_pipe is
         it_sends   : unsigned(31 downto 0);
         it_resumed : std_logic;
 
-        reports   : reports_t;
-        nreports  : natural range 0 to 4;
+        rep       : report_t;               -- at most one an event: it ends the walk
+        has_rep   : std_logic;
         untracked : unsigned(5 downto 0);
     end record;
 
@@ -216,7 +214,7 @@ architecture rtl of drain_pipe is
         left       => (others => '0'),
         last_atom  => '0',
         early      => '0',
-        early_rep  => 0,
+        early_rep  => '0',
         target     => (others => '0'),
         where      => SPOT_NONE,
         it_started => '0',
@@ -224,8 +222,8 @@ architecture rtl of drain_pipe is
         it_last    => (others => '0'),
         it_sends   => (others => '0'),
         it_resumed => '0',
-        reports    => (others => ((others => '0'), (others => '0'))),
-        nreports   => 0,
+        rep        => ((others => '0'), (others => '0')),
+        has_rep    => '0',
         untracked  => (others => '0')
     );
 
@@ -314,34 +312,32 @@ architecture rtl of drain_pipe is
         return x.early = '0' or ((tok.owed = '1' or tok.resolved = '1') and tok.addr = x.target);
     end function;
 
-    -- Reports already given: the target looked up with no event reported then
-    function early_skip(x : walker_t; tok : spot_t) return natural is
+    -- The report already given: the token unit looked the target up first and reported it
+    function early_skip(x : walker_t; tok : spot_t) return boolean is
     begin
-        if x.early = '1' and tok.resolved = '1' then
-            return x.early_rep;
-        end if;
-        return 0;
+        return x.early = '1' and tok.resolved = '1' and x.early_rep = '1';
     end function;
 
-    -- What the token's walker x does, with given of its reports given: walk again (its early
-    -- start was wrong), give a report, give its item, or pass the token on
+    -- What the token's walker x does, given its report or not: walk again (its early start was
+    -- wrong), give its report, give its item, or pass the token on
     function gives_redo(x : walker_t; tok : spot_t) return boolean is
     begin
         return x.state = S_DONE and not early_right(x, tok);
     end function;
 
-    function gives_rep(x : walker_t; tok : spot_t; given : natural) return boolean is
+    function gives_rep(x : walker_t; tok : spot_t; given : std_logic) return boolean is
     begin
-        return x.state = S_DONE and early_right(x, tok) and given + early_skip(x, tok) < x.nreports;
+        return x.state = S_DONE and early_right(x, tok) and x.has_rep = '1' and given = '0'
+               and not early_skip(x, tok);
     end function;
 
-    function gives_item(x : walker_t; tok : spot_t; given : natural) return boolean is
+    function gives_item(x : walker_t; tok : spot_t; given : std_logic) return boolean is
     begin
         return x.state = S_DONE and early_right(x, tok) and not gives_rep(x, tok, given)
                and x.it_started = '1';
     end function;
 
-    function gives_pass(x : walker_t; tok : spot_t; given : natural; ready : std_logic) return boolean is
+    function gives_pass(x : walker_t; tok : spot_t; given, ready : std_logic) return boolean is
     begin
         return x.state = S_DONE and early_right(x, tok) and not gives_rep(x, tok, given)
                and (not gives_item(x, tok, given) or ready = '1');
@@ -414,7 +410,7 @@ architecture rtl of drain_pipe is
     signal tok_at     : natural range 0 to WALKERS - 1;  -- the walker of the next event to give
     signal tok_where  : spot_t;
     signal tok_resume : resume_t;
-    signal given      : natural range 0 to 4;            -- its reports given so far
+    signal given      : std_logic;                       -- its report given
     signal holder     : walker_t;
     signal give_rep   : std_logic;                       -- the holder gives a report
     signal give_item  : std_logic;                       -- the holder has an item to give
@@ -662,9 +658,9 @@ begin
 
             procedure report_lost(code : std_logic_vector(3 downto 0); addr : unsigned) is
             begin
-                assert v.nreports < 4 report "drain_pipe: more than 4 reports in an event" severity failure;
-                v.reports(v.nreports) := (code, resize(addr, 32));
-                v.nreports            := v.nreports + 1;
+                assert v.has_rep = '0' report "drain_pipe: two reports in a walk" severity failure;
+                v.rep     := (code, resize(addr, 32));
+                v.has_rep := '1';
             end procedure;
 
             -- Into a state that reads
@@ -712,10 +708,10 @@ begin
                 end if;
                 v.it_started := '0';
                 v.it_sends   := (others => '0');
-                v.nreports   := 0;
+                v.has_rep    := '0';
                 v.untracked  := (others => '0');
                 v.early      := '0';
-                v.early_rep  := 0;
+                v.early_rep  := '0';
             end procedure;
 
             -- From where the token left execution, its target looked up
@@ -793,7 +789,7 @@ begin
                                     report_lost(REPORT_NOT_A_BLOCK, r.target);
                                     v.where := SPOT_NONE;
                                 end if;
-                                v.early_rep := v.nreports;
+                                v.early_rep := v.has_rep;
                                 at_atom;
                             end if;
 
@@ -911,7 +907,6 @@ begin
         variable run      : run_t;
         variable k, j     : entry_t;
         variable last     : entry_t;
-        variable rep      : report_t;
         variable raised   : boolean;  -- a report given this cycle
 
         procedure report_lost(code : std_logic_vector(3 downto 0); addr : unsigned) is
@@ -985,7 +980,7 @@ begin
                 tok_at          <= 0;
                 tok_where       <= SPOT_NONE;
                 tok_resume      <= RESUME_NONE;
-                given           <= 0;
+                given           <= '0';
                 items           <= (others => '0');
                 reports         <= (others => '0');
                 item_stall      <= (others => '0');
@@ -1025,9 +1020,8 @@ begin
 
                     when U_IDLE =>
                         if give_rep = '1' then
-                            rep := holder.reports(given + early_skip(holder, tok_where));
-                            report_lost(rep.code, rep.addr);
-                            given <= given + 1;
+                            report_lost(holder.rep.code, holder.rep.addr);
+                            given <= '1';
                         end if;
                         if give_pass = '1' then
                             if give_item = '1' then
@@ -1041,7 +1035,7 @@ begin
                             where          := holder.where;
                             where.resolved := '0';
                             tok_at         <= (tok_at + 1) mod WALKERS;
-                            given          <= 0;
+                            given          <= '0';
                         elsif tok_where.owed = '1' and (holder.state = S_TOKEN
                               or (holder.state = S_FREE and s_event_tvalid = '0')) then
                             -- the target the token owes, before its event or while none comes
@@ -1177,7 +1171,7 @@ begin
                     when U_PASS =>  -- the walker that held the event frees itself
                         where.resolved := '0';
                         tok_at         <= (tok_at + 1) mod WALKERS;
-                        given          <= 0;
+                        given          <= '0';
                         v.state        := U_IDLE;
 
                 end case;
