@@ -18,22 +18,21 @@ use work.drain_pkg.all;
 --
 -- Processes:
 --   take     events go to WALKERS walkers in rotation;
---   grant    one rank read and RECORD_PORTS record reads a cycle: the token
---            unit first, then the walkers, oldest event first;
+--   grant    the rank to the token unit, else to an event starting early;
+--            RECORD_PORTS record reads a cycle, the unit's first;
 --   walker   walks one event's atoms, then waits to give it;
 --   token    the token unit: holds where execution is after the events given
---            so far, gives each walker's reports and item in order, and does
---            the events that wait for the token anyway (exceptions, returns
---            from the kernel, the other kinds).
+--            so far, looks up the target it owes, gives each walker's reports
+--            and item in order, and does the events that wait for it anyway
+--            (exceptions, returns from the kernel, the other kinds).
 -- A walker waits for the token before starting, except after a branch's E:
--- it starts at once at that target, which the branch leaves for it to look
--- up. If the walk before stopped short of the target, it walks again.
+-- it starts at once at that target, looked up as it is taken. If the walk
+-- before stopped short of the target, it walks again.
 --
--- Walker states: S_FREE, [S_GO] S_RUN per atom in a block, S_DONE (S_GO when
--- a target is still to look up: an event taken from the token first looks up
--- the one the branch before it left); S_TOKEN until the token comes, S_UNIT
--- while the unit has the event.
--- Unit states: [U_GO] for the target owed; U_START, then for an exception
+-- Walker states: S_FREE, [S_GO] S_RUN per atom in a block, S_DONE (S_GO for
+-- an early start); S_TOKEN until the token comes, S_UNIT while the unit has
+-- the event.
+-- Unit states: U_GO for the target owed; U_START, then for an exception
 -- U_SPLIT U_CUT_RUN [U_CUT_AFTER] [U_CUT_OWN] [U_ITEM], for a return [U_GO];
 -- U_PASS.
 
@@ -171,10 +170,8 @@ architecture rtl of drain_pipe is
         state : state_t;
         asked : std_logic;  -- the read of this state is granted, its answer not in yet
 
-        -- The read the walker wants, registered from its state for grant
-        want_rank : std_logic;
+        -- The record read the walker wants, registered from its state for grant
         want_rec  : std_logic;
-        rank_addr : unsigned(31 downto 0);
         rec_entry : entry_t;
 
         -- The event
@@ -189,11 +186,7 @@ architecture rtl of drain_pipe is
 
         early     : std_logic;              -- started at the branch target, before the token
         early_rep : natural range 0 to 4;   -- reports of that target's lookup
-        target    : unsigned(31 downto 0);  -- that target, or the one looked up with no event
-        idle_go   : std_logic;              -- no event: looking up the target the token owes
-
-        go_target : unsigned(31 downto 0);
-        go_ends   : std_logic;              -- the lookup is the event's last step
+        target    : unsigned(31 downto 0);  -- that target
 
         where : spot_t;
 
@@ -212,9 +205,7 @@ architecture rtl of drain_pipe is
     constant WALKER_FREE : walker_t := (
         state      => S_FREE,
         asked      => '0',
-        want_rank  => '0',
         want_rec   => '0',
-        rank_addr  => (others => '0'),
         rec_entry  => (others => '0'),
         kind       => (others => '0'),
         count      => (others => '0'),
@@ -227,9 +218,6 @@ architecture rtl of drain_pipe is
         early      => '0',
         early_rep  => 0,
         target     => (others => '0'),
-        idle_go    => '0',
-        go_target  => (others => '0'),
-        go_ends    => '0',
         where      => SPOT_NONE,
         it_started => '0',
         it_first   => (others => '0'),
@@ -243,8 +231,8 @@ architecture rtl of drain_pipe is
 
     type walkers_t is array (0 to WALKERS - 1) of walker_t;
 
-    -- The token unit: gives the walkers' items in order, and does the events that wait for the
-    -- token anyway (exceptions, returns from the kernel, the other kinds)
+    -- The token unit: gives the walkers' items in order, looks up the target the token owes, and
+    -- does the events that wait for the token anyway (exceptions, returns, the other kinds)
     type unit_state_t is (
         U_IDLE,                            -- the token is at a walker
         U_GO, U_START,                     -- the lookup the token owes, then the event
@@ -265,7 +253,7 @@ architecture rtl of drain_pipe is
         kind      : std_logic_vector(2 downto 0);
         addr      : unsigned(31 downto 0);
         go_target : unsigned(31 downto 0);
-        go_ends   : std_logic;
+        go_ends   : std_logic;  -- the event is through after the lookup; else it is the token's
 
         cut : spot_t;  -- where the exception found execution
 
@@ -350,7 +338,7 @@ architecture rtl of drain_pipe is
     function gives_item(x : walker_t; tok : spot_t; given : natural) return boolean is
     begin
         return x.state = S_DONE and early_right(x, tok) and not gives_rep(x, tok, given)
-               and x.it_started = '1' and x.idle_go = '0';
+               and x.it_started = '1';
     end function;
 
     function gives_pass(x : walker_t; tok : spot_t; given : natural; ready : std_logic) return boolean is
@@ -399,7 +387,6 @@ architecture rtl of drain_pipe is
     signal too_large   : std_logic;
 
     -- grant
-    signal rank_grant : std_logic_vector(WALKERS - 1 downto 0);
     signal rec_grant  : std_logic_vector(WALKERS - 1 downto 0);
     signal unit_grant : std_logic;
 
@@ -535,8 +522,10 @@ begin
 
     -- take: the next event to the walker whose turn it is, when free
 
-    s_event_tready <= '1' when wk(turn).state = S_FREE and too_large = '0' else '0';
-    take           <= s_event_tvalid when wk(turn).state = S_FREE and too_large = '0' else '0';
+    s_event_tready <= '1' when wk(turn).state = S_FREE and too_large = '0' and u.want_rank = '0'
+                      else '0';
+    take           <= s_event_tvalid when wk(turn).state = S_FREE and too_large = '0'
+                                          and u.want_rank = '0' else '0';
     take_early     <= take and next_early when walks(s_event_tdata) else '0';
 
     take_events : process(aclk)
@@ -578,43 +567,26 @@ begin
                 and i_entries > MAX_ENTRIES)
         report "drain_pipe: i_entries is past MAX_ENTRIES" severity failure;
 
-    -- grant: the reads asked for, oldest event first: the token unit, the token's walker, then on
-    -- in rotation. An early event, younger than all others, asks as it is taken.
+    -- grant: the rank to the token unit, else to an event starting early as it is taken (take
+    -- waits for the unit); the records to the unit, then the walkers from the token's on
 
     grant : process(wk, u, tok_at, take_early, turn, next_target)
-        variable want_rank : std_logic_vector(WALKERS - 1 downto 0);
         variable want_rec  : std_logic_vector(WALKERS - 1 downto 0);
         variable g, recs   : std_logic_vector(WALKERS - 1 downto 0);
-        variable addr      : unsigned(31 downto 0);
         variable entry     : entry_t;
         variable first     : natural range 0 to RECORD_PORTS;
     begin
         for w in 0 to WALKERS - 1 loop
-            want_rank(w) := wk(w).want_rank;
-            want_rec(w)  := wk(w).want_rec;
+            want_rec(w) := wk(w).want_rec;
         end loop;
 
-        g    := first_from(want_rank, tok_at);
-        addr := (others => '0');
-        for w in 0 to WALKERS - 1 loop
-            if g(w) = '1' then
-                addr := addr or wk(w).rank_addr;
-            end if;
-        end loop;
-        rank_grant   <= (others => '0');
         rank_s_split <= '0';
         if u.want_rank = '1' then
             rank_s_valid <= '1';
             rank_s_tag   <= UNIT;
             rank_s_addr  <= u.rank_addr;
             rank_s_split <= u.rank_split;
-        elsif want_rank /= (want_rank'range => '0') then
-            rank_grant   <= g;
-            rank_s_valid <= '1';
-            rank_s_tag   <= index_of(g);
-            rank_s_addr  <= addr;
         else
-            rank_grant(turn) <= take_early;
             rank_s_valid     <= take_early;
             rank_s_tag       <= turn;
             rank_s_addr      <= next_target;
@@ -702,14 +674,6 @@ begin
                 v.asked := '0';
             end procedure;
 
-            -- Look target up; ends: the event is through after it
-            procedure go(target : unsigned(31 downto 0); ends : std_logic) is
-            begin
-                v.go_target := target;
-                v.go_ends   := ends;
-                read(S_GO);
-            end procedure;
-
             -- The atom from where: a record in a block, else the remaining atoms at once
             procedure at_atom is
             begin
@@ -752,19 +716,14 @@ begin
                 v.untracked  := (others => '0');
                 v.early      := '0';
                 v.early_rep  := 0;
-                v.idle_go    := '0';
             end procedure;
 
-            -- From where the token left execution
+            -- From where the token left execution, its target looked up
             procedure from_token is
             begin
                 v.where          := tok_where;
                 v.where.resolved := '0';
-                if tok_where.owed = '1' then
-                    go(tok_where.addr, '0');
-                else
-                    at_atom;
-                end if;
+                at_atom;
             end procedure;
         begin
             if rising_edge(aclk) then
@@ -782,7 +741,7 @@ begin
                             run     := runs_m_run(p);
                         end if;
                     end loop;
-                    if rank_grant(w) = '1' or rec_grant(w) = '1' then
+                    if rec_grant(w) = '1' then
                         v.asked := '1';
                     end if;
 
@@ -790,8 +749,9 @@ begin
 
                     case r.state is
 
-                        when S_FREE =>  -- take is s_event_tvalid, the tables fitting
-                            if s_event_tvalid = '1' and too_large = '0' and turn = w then
+                        when S_FREE =>  -- take is s_event_tvalid, the tables fitting, the rank free
+                            if s_event_tvalid = '1' and too_large = '0' and u.want_rank = '0'
+                               and turn = w then
                                 v.kind    := s_event_tdata(63 downto 61);
                                 v.count   := unsigned(s_event_tdata(60 downto 56));
                                 v.bits    := s_event_tdata(55 downto 32);
@@ -802,48 +762,39 @@ begin
                                 end if;
                                 fresh;
                                 if next_early = '1' and walks(s_event_tdata) then
+                                    -- its lookup granted as it is taken
                                     v.early  := '1';
                                     v.target := next_target;
-                                    go(next_target, '0');
-                                    v.asked  := rank_grant(w);
+                                    v.state  := S_GO;
+                                    v.asked  := '1';
                                 else
                                     v.state := S_TOKEN;
                                 end if;
-                            elsif tok_at = w and s_event_tvalid = '0' and tok_where.owed = '1' then
-                                fresh;
-                                v.idle_go := '1';
-                                v.target  := tok_where.addr;
-                                go(tok_where.addr, '1');
                             end if;
 
                         when S_TOKEN =>  -- an event that does not walk goes to the token unit
-                            if tok_at = w and r.walking = '1' then
+                            if tok_at = w and r.walking = '1' and u.state = U_IDLE
+                               and tok_where.owed = '0' then
                                 from_token;
                             elsif tok_at = w and unit_takes = '1' then
                                 v.state := S_UNIT;
                             end if;
 
-                        when S_GO =>
+                        when S_GO =>  -- started early: the branch target's lookup
                             if got_rank then
-                                if r.go_target = unsigned(OUTSIDE) then
-                                    report_lost(REPORT_LEFT_RANGE, r.go_target);
+                                if r.target = unsigned(OUTSIDE) then
+                                    report_lost(REPORT_LEFT_RANGE, r.target);
                                     v.where := SPOT_NONE;
                                 elsif rank_m_ok = '1' then
                                     v.where := spot_at(rank_m_entry);
-                                elsif in_skips(r.go_target, skip_lo, skip_hi, i_skip_count) then
-                                    v.where := spot_untracked(r.go_target);
+                                elsif in_skips(r.target, skip_lo, skip_hi, i_skip_count) then
+                                    v.where := spot_untracked(r.target);
                                 else
-                                    report_lost(REPORT_NOT_A_BLOCK, r.go_target);
+                                    report_lost(REPORT_NOT_A_BLOCK, r.target);
                                     v.where := SPOT_NONE;
                                 end if;
-                                if r.early = '1' then
-                                    v.early_rep := v.nreports;
-                                end if;
-                                if r.go_ends = '1' then
-                                    v.state := S_DONE;
-                                else
-                                    at_atom;
-                                end if;
+                                v.early_rep := v.nreports;
+                                at_atom;
                             end if;
 
                         -- An atom's run: N goes on after it, E to the branch target
@@ -893,24 +844,13 @@ begin
 
                     end case;
 
-                    -- The next state's read, chosen from the state left: only registers on the way
-                    v.want_rank := '0';
-                    v.want_rec  := '0';
-                    if v.state = S_GO and v.asked = '0' then
-                        v.want_rank := '1';
-                    end if;
+                    -- The record read of the next state, its entry chosen from the state left
+                    v.want_rec := '0';
                     if v.state = S_RUN and v.asked = '0' then
                         v.want_rec := '1';
                     end if;
                     case r.state is
-                        when S_FREE =>
-                            if s_event_tvalid = '1' and too_large = '0' and turn = w then
-                                v.rank_addr := next_target;
-                            else
-                                v.rank_addr := tok_where.addr;
-                            end if;
                         when S_TOKEN =>
-                            v.rank_addr := tok_where.addr;
                             v.rec_entry := tok_where.k;
                         when S_GO =>
                             v.rec_entry := resize(rank_m_entry, ENTRY_BITS);
@@ -936,7 +876,7 @@ begin
     give_pass  <= '1' when u.state = U_IDLE and gives_pass(holder, tok_where, given, m_item_tready)
                   else '0';
     unit_takes <= '1' when u.state = U_IDLE and holder.state = S_TOKEN and holder.walking = '0'
-                  else '0';
+                           and tok_where.owed = '0' else '0';
 
     m_item_tvalid <= '1' when give_item = '1' or u.state = U_ITEM else '0';
     item_flags    <= (0 => u.it_resumed, others => '0') when u.state = U_ITEM
@@ -960,7 +900,7 @@ begin
         all_free <= f;
     end process;
 
-    o_idle <= all_free and not tok_where.owed;
+    o_idle <= all_free and not tok_where.owed when u.state = U_IDLE else '0';
 
     token : process(aclk)
         variable r, v     : unit_t;
@@ -1072,7 +1012,7 @@ begin
                     v.want_rec  := '0';
                 end if;
 
-                if all_free = '0' then
+                if all_free = '0' or r.state /= U_IDLE then
                     busy <= sat_inc(busy);
                 end if;
                 if (give_item = '1' or r.state = U_ITEM) and m_item_tready = '0' then
@@ -1100,23 +1040,17 @@ begin
                             end if;
                             where          := holder.where;
                             where.resolved := '0';
-                            if holder.idle_go = '1' then
-                                -- no event: the token keeps its place, its target now looked up
-                                where.resolved := '1';
-                                where.addr     := holder.target;
-                            else
-                                tok_at <= (tok_at + 1) mod WALKERS;
-                            end if;
-                            given <= 0;
+                            tok_at         <= (tok_at + 1) mod WALKERS;
+                            given          <= 0;
+                        elsif tok_where.owed = '1' and (holder.state = S_TOKEN
+                              or (holder.state = S_FREE and s_event_tvalid = '0')) then
+                            -- the target the token owes, before its event or while none comes
+                            go(tok_where.addr, '0');
                         elsif unit_takes = '1' then
-                            v.kind := holder.kind;
-                            v.addr := holder.addr;
+                            v.kind         := holder.kind;
+                            v.addr         := holder.addr;
                             where.resolved := '0';
-                            if tok_where.owed = '1' then
-                                go(tok_where.addr, '0');
-                            else
-                                v.state := U_START;
-                            end if;
+                            v.state        := U_START;
                         end if;
 
                     when U_GO =>
@@ -1135,7 +1069,10 @@ begin
                             if r.go_ends = '1' then
                                 v.state := U_PASS;
                             else
-                                v.state := U_START;
+                                -- the token's: an early start at that target holds
+                                where.resolved := '1';
+                                where.addr     := r.go_target;
+                                v.state        := U_IDLE;
                             end if;
                         end if;
 
