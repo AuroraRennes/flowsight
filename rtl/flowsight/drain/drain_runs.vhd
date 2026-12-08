@@ -10,9 +10,9 @@ use work.drain_pkg.all;
 -- end of its run (bits 5:0) and the run's sends (bits 16:6).
 --
 -- Takes PORTS reads a cycle; each is answered LATENCY cycles after it, with its
--- tag, also given one-hot in m_hit. An entry past MAX_ENTRIES reads as zero.
--- The answer also gives the run's last entry, the entry after it, and whether
--- that one is past the i_entries entries.
+-- tag, also given one-hot in m_hit. A record past the table (at i_entries or
+-- after) reads as zero. The answer also gives the run's last entry, the entry
+-- after it, and whether that one is past the table.
 
 entity drain_runs is
     generic (
@@ -59,7 +59,8 @@ architecture rtl of drain_runs is
         valid  : std_logic;
         tag    : natural range 0 to TAGS - 1;
         hit    : std_logic_vector(TAGS - 1 downto 0);  -- the tag, one-hot, when valid
-        word   : std_logic_vector(16 downto 0);
+        word   : std_logic_vector(16 downto 0);        -- as read; the last stage's, zero if not held
+        held   : std_logic;                            -- the entry is in the table
         entry  : entry_t;                              -- the entry read
         succ   : entry_t;                              -- the entry after it
         room   : unsigned(6 downto 0);                 -- the table's entries after it, up to 64
@@ -69,25 +70,24 @@ architecture rtl of drain_runs is
     end record;
 
     constant STAGE_EMPTY : stage_t := (
-        valid => '0', tag => 0, hit => (others => '0'), word => (others => '0'),
+        valid => '0', tag => 0, hit => (others => '0'), word => (others => '0'), held => '0',
         entry => (others => '0'), succ => (others => '0'), room => (others => '0'),
         last => (others => '0'), next_k => (others => '0'), off => '0'
     );
 
-    -- The requests, registered: the entry, and whether it is held
+    -- The requests, registered
     type request_t is record
         valid : std_logic;
         tag   : natural range 0 to TAGS - 1;
-        held  : boolean;
         entry : natural range 0 to MAX_ENTRIES - 1;
         full  : entry_t;  -- the entry asked for
         succ  : entry_t;
     end record;
 
     type requests_t is array (0 to PORTS - 1) of request_t;
-    -- Copied as needed: they drive the address and reset of many memories
+    -- Copied as needed: they drive the address of many memories
     attribute max_fanout : integer;
-    signal reqs : requests_t := (others => ('0', 0, false, 0, (others => '0'), (others => '0')));
+    signal reqs : requests_t := (others => ('0', 0, 0, (others => '0'), (others => '0')));
 
     attribute max_fanout of reqs : signal is 16;
 
@@ -121,7 +121,6 @@ begin
             for p in 0 to PORTS - 1 loop
                 reqs(p).valid <= s_valid(p);
                 reqs(p).tag   <= s_tag(p);
-                reqs(p).held  <= s_entry(p) < MAX_ENTRIES;
                 reqs(p).entry <= to_integer(s_entry(p) mod MAX_ENTRIES);
                 reqs(p).full  <= resize(s_entry(p), ENTRY_BITS);
                 reqs(p).succ  <= resize(s_entry(p), ENTRY_BITS) + 1;
@@ -130,8 +129,10 @@ begin
                 pipes(p)(0).tag   <= reqs(p).tag;
                 pipes(p)(0).entry <= reqs(p).full;
                 pipes(p)(0).succ  <= reqs(p).succ;
+                pipes(p)(0).held  <= '1';
                 left := ('0' & resize(i_entries, ENTRY_BITS)) - ('0' & reqs(p).succ);
                 if left(ENTRY_BITS) = '1' then  -- the entry is past the table
+                    pipes(p)(0).held <= '0';
                     pipes(p)(0).room <= (others => '0');
                 elsif left > 64 then
                     pipes(p)(0).room <= to_unsigned(64, 7);
@@ -145,15 +146,16 @@ begin
                         pipes(p)(0).hit(t) <= '0';
                     end if;
                 end loop;
-                if reqs(p).held then
-                    pipes(p)(0).word <= mem(reqs(p).entry);
-                else
-                    pipes(p)(0).word <= (others => '0');
-                end if;
+                pipes(p)(0).word <= mem(reqs(p).entry);
                 for s in 1 to LATENCY - 2 loop
                     pipes(p)(s) <= pipes(p)(s - 1);
                 end loop;
+                -- a record past the table reads as zero
                 len := unsigned(pipes(p)(LATENCY - 3).word(5 downto 0));
+                if pipes(p)(LATENCY - 3).held = '0' then
+                    len := (others => '0');
+                    pipes(p)(LATENCY - 2).word <= (others => '0');
+                end if;
                 pipes(p)(LATENCY - 2).last   <= pipes(p)(LATENCY - 3).entry + len;
                 pipes(p)(LATENCY - 2).next_k <= pipes(p)(LATENCY - 3).succ + len;
                 if resize(len, 7) >= pipes(p)(LATENCY - 3).room then
