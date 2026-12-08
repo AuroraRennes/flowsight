@@ -14,8 +14,8 @@ from insight.drain.testbench import write
 
 
 def table(entries, skips):
-    # Each entry a different nonzero word count, so that a misread entry layout shows in the walk
-    entries = [replace(entry, words=0x5A00 + k) for k, entry in enumerate(entries)]
+    # Each entry a different nonzero annotation address, so that a misread entry layout shows in the walk
+    entries = [replace(entry, annotation=0x5A00 + k) for k, entry in enumerate(entries)]
     return Table(entries, [(entry.address, k) for k, entry in enumerate(entries)], list(skips))
 
 

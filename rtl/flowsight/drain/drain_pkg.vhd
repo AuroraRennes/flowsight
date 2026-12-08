@@ -31,11 +31,10 @@ package drain_pkg is
     --   +4  annotation address
     --   +8  bits 14:0 the instruction count, bit 15 set when the block ends in a waypoint (branch,
     --       call, return or isb), bits 31:16 the send count
-    --   +12 the number of annotation words, 16 bits
-    --   +14 each send's instruction index, 16 bits, in instruction order, padded to 4 bytes
+    --   +12 each send's instruction index, 16 bits, in instruction order, padded to 4 bytes
     -- Index (.hbngidx): 8-byte records sorted by address, the block's address then its entry's
     -- offset in the table.
-    constant ENTRY_HEADER : natural := 14;  -- bytes before the send indices
+    constant ENTRY_HEADER : natural := 12;  -- bytes before the send indices
 
     -- Reports: the trace and the table disagree, the position is lost
     constant REPORT_NOT_A_BLOCK : std_logic_vector(3 downto 0) := x"1";  -- a target neither the start of a block nor untracked
