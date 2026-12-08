@@ -306,10 +306,11 @@ architecture rtl of drain_pipe is
         return data(63 downto 61) = KIND_BRANCH and n > 0 and n <= 24 and data(31 + n) = '1';
     end function;
 
-    -- The early start was right: the walk before ended at the branch target
+    -- The early start was right: the walk before ended at the branch target. That target is the
+    -- address of the event before, the only one the token can owe or have looked up then.
     function early_right(x : walker_t; tok : spot_t) return boolean is
     begin
-        return x.early = '0' or ((tok.owed = '1' or tok.resolved = '1') and tok.addr = x.target);
+        return x.early = '0' or tok.owed = '1' or tok.resolved = '1';
     end function;
 
     -- The report already given: the token unit looked the target up first and reported it
@@ -897,6 +898,11 @@ begin
     end process;
 
     o_idle <= all_free and not tok_where.owed when u.state = U_IDLE else '0';
+
+    assert not (rising_edge(aclk) and holder.state = S_DONE and holder.early = '1'
+                and (tok_where.owed = '1' or tok_where.resolved = '1')
+                and tok_where.addr /= holder.target)
+        report "drain_pipe: the token owes another target than the early start's" severity failure;
 
     token : process(aclk)
         variable r, v     : unit_t;
