@@ -82,12 +82,14 @@ architecture rtl of drain_runs is
         entry : natural range 0 to MAX_ENTRIES - 1;
         full  : entry_t;  -- the entry asked for
         succ  : entry_t;
-        room  : unsigned(6 downto 0);
     end record;
 
     type requests_t is array (0 to PORTS - 1) of request_t;
-    signal reqs : requests_t := (others => ('0', 0, false, 0, (others => '0'), (others => '0'),
-                                            (others => '0')));
+    -- Copied as needed: they drive the address and reset of many memories
+    attribute max_fanout : integer;
+    signal reqs : requests_t := (others => ('0', 0, false, 0, (others => '0'), (others => '0')));
+
+    attribute max_fanout of reqs : signal is 16;
 
     type pipe_t is array (0 to LATENCY - 2) of stage_t;
     type pipes_t is array (0 to PORTS - 1) of pipe_t;
@@ -123,21 +125,19 @@ begin
                 reqs(p).entry <= to_integer(s_entry(p) mod MAX_ENTRIES);
                 reqs(p).full  <= resize(s_entry(p), ENTRY_BITS);
                 reqs(p).succ  <= resize(s_entry(p), ENTRY_BITS) + 1;
-                left := ('0' & resize(i_entries, ENTRY_BITS))
-                        - ('0' & resize(s_entry(p), ENTRY_BITS)) - 1;
-                if left(ENTRY_BITS) = '1' then  -- the entry is past the table
-                    reqs(p).room <= (others => '0');
-                elsif left > 64 then
-                    reqs(p).room <= to_unsigned(64, 7);
-                else
-                    reqs(p).room <= left(6 downto 0);
-                end if;
 
                 pipes(p)(0).valid <= reqs(p).valid;
                 pipes(p)(0).tag   <= reqs(p).tag;
                 pipes(p)(0).entry <= reqs(p).full;
                 pipes(p)(0).succ  <= reqs(p).succ;
-                pipes(p)(0).room  <= reqs(p).room;
+                left := ('0' & resize(i_entries, ENTRY_BITS)) - ('0' & reqs(p).succ);
+                if left(ENTRY_BITS) = '1' then  -- the entry is past the table
+                    pipes(p)(0).room <= (others => '0');
+                elsif left > 64 then
+                    pipes(p)(0).room <= to_unsigned(64, 7);
+                else
+                    pipes(p)(0).room <= left(6 downto 0);
+                end if;
                 for t in 0 to TAGS - 1 loop
                     if reqs(p).valid = '1' and reqs(p).tag = t then
                         pipes(p)(0).hit(t) <= '1';

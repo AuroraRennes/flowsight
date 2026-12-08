@@ -10,8 +10,9 @@ use work.drain_pkg.all;
 -- set where a block starts, and per group of 64 bits the block starts before
 -- it.
 --
--- Takes one read a cycle; each is answered LATENCY cycles after it, with its
--- tag. A read is one of:
+-- Takes one read a cycle, of an address given as its offset from the rank's
+-- base; each is answered LATENCY cycles after it, with its tag. A read is one
+-- of:
 --   lookup  whether a block starts at the address, and its entry;
 --   split   where an exception falls: the entry containing the address, and
 --           whether the address is that entry's start (the rank's end counts
@@ -30,7 +31,6 @@ entity drain_rank is
         aclk : in std_logic;
 
         -- Configuration, held while running
-        i_rank_base : in unsigned(31 downto 0);  -- the first instruction
         i_rank_size : in unsigned(31 downto 0);  -- the instructions
         i_entries   : in unsigned(31 downto 0);
 
@@ -40,10 +40,10 @@ entity drain_rank is
         i_addr : in unsigned(31 downto 0);
         i_data : in std_logic_vector(63 downto 0);
 
-        s_valid : in std_logic;
-        s_tag   : in natural range 0 to TAGS - 1;
-        s_addr  : in unsigned(31 downto 0);
-        s_split : in std_logic;
+        s_valid  : in std_logic;
+        s_tag    : in natural range 0 to TAGS - 1;
+        s_offset : in unsigned(31 downto 0);  -- the address less the rank's base
+        s_split  : in std_logic;
 
         m_valid : out std_logic;
         m_tag   : out natural range 0 to TAGS - 1;
@@ -76,7 +76,7 @@ architecture rtl of drain_rank is
         tag   : natural range 0 to TAGS - 1;
         split : std_logic;
         place : place_t;
-        below : std_logic_vector(63 downto 0);  -- the bits to count: before the instruction, or to it
+        below : std_logic_vector(63 downto 0);  -- the bits counted: below the instruction, or to it
         at    : std_logic_vector(63 downto 0);  -- the instruction's bit
         bits  : std_logic_vector(63 downto 0);
         count : unsigned(31 downto 0);
@@ -85,17 +85,10 @@ architecture rtl of drain_rank is
     constant STAGE_EMPTY : stage_t := ('0', 0, '0', OUTSIDE_RANK, (others => '0'), (others => '0'),
                                        (others => '0'), (others => '0'));
 
-    -- The request, registered, with its offset from the base
-    type request_t is record
-        valid : std_logic;
-        tag   : natural range 0 to TAGS - 1;
-        split : std_logic;
-        diff  : unsigned(31 downto 0);
-    end record;
+    -- The group read straight from the request, then held in the memories' output registers
+    constant GROUP_BITS : natural := clog2(MAX_GROUPS);
 
-    signal req : request_t := ('0', 0, '0', (others => '0'));
-
-    type stages_t is array (0 to LATENCY - 3) of stage_t;
+    type stages_t is array (0 to LATENCY - 2) of stage_t;
     signal stages : stages_t := (others => STAGE_EMPTY);
 
     -- Flip-flops, not shift registers
@@ -133,6 +126,8 @@ architecture rtl of drain_rank is
 begin
 
     assert LATENCY >= 3 report "drain_rank: LATENCY is at least 3" severity failure;
+    assert 2 ** GROUP_BITS = MAX_GROUPS
+        report "drain_rank: MAX_GROUPS is a power of two" severity failure;
 
     tables : process(aclk)
     begin
@@ -147,33 +142,31 @@ begin
         end if;
     end process;
 
-    -- The request, then the group read, LATENCY - 3 stages, and the answer
+    -- The group read with the request, then LATENCY - 2 stages, the first in the memories, and the
+    -- answer
     read : process(aclk)
-        variable i : unsigned(29 downto 0);
-        variable g : natural;
+        variable diff : unsigned(31 downto 0);
+        variable i    : unsigned(29 downto 0);
     begin
         if rising_edge(aclk) then
-            req.valid <= s_valid;
-            req.tag   <= s_tag;
-            req.split <= s_split;
-            req.diff  <= s_addr - i_rank_base;
-
-            i := req.diff(31 downto 2);
-            stages(0).valid <= req.valid;
-            stages(0).tag   <= req.tag;
-            stages(0).split <= req.split;
+            diff := s_offset;
+            i    := diff(31 downto 2);
+            stages(0).valid <= s_valid;
+            stages(0).tag   <= s_tag;
+            stages(0).split <= s_split;
             -- a split counts the instruction's own bit: the entry containing it is that count - 1
             for b in 0 to 63 loop
                 stages(0).below(b) <= '0';
                 stages(0).at(b)    <= '0';
-                if b < to_integer(i(5 downto 0)) or (b = to_integer(i(5 downto 0)) and req.split = '1') then
+                if b < to_integer(i(5 downto 0))
+                   or (b = to_integer(i(5 downto 0)) and s_split = '1') then
                     stages(0).below(b) <= '1';
                 end if;
                 if b = to_integer(i(5 downto 0)) then
                     stages(0).at(b) <= '1';
                 end if;
             end loop;
-            if req.diff(1 downto 0) /= "00" or i > i_rank_size or (req.split = '0' and i = i_rank_size)
+            if diff(1 downto 0) /= "00" or i > i_rank_size or (s_split = '0' and i = i_rank_size)
                or (i < i_rank_size and i(29 downto 6) >= MAX_GROUPS) then
                 stages(0).place <= OUTSIDE_RANK;
             elsif i = i_rank_size then
@@ -181,15 +174,10 @@ begin
             else
                 stages(0).place <= IN_GROUP;
             end if;
-            if i(29 downto 6) < MAX_GROUPS then
-                g := to_integer(i(29 downto 6));
-                stages(0).bits  <= bits_mem(g);
-                stages(0).count <= count_mem(g);
-            else
-                stages(0).bits  <= (others => '0');
-                stages(0).count <= (others => '0');
-            end if;
-            for s in 1 to LATENCY - 3 loop
+            -- past MAX_GROUPS the group read is any: the answer is not ok
+            stages(0).bits  <= bits_mem(to_integer(i(GROUP_BITS + 5 downto 6)));
+            stages(0).count <= count_mem(to_integer(i(GROUP_BITS + 5 downto 6)));
+            for s in 1 to LATENCY - 2 loop
                 stages(s) <= stages(s - 1);
             end loop;
         end if;
@@ -204,7 +192,7 @@ begin
         variable hi     : unsigned(ENTRY_BITS - 8 downto 0);
     begin
         if rising_edge(aclk) then
-            last   := stages(LATENCY - 3);
+            last   := stages(LATENCY - 2);
             if (last.bits and last.at) /= (63 downto 0 => '0') then
                 starts := '1';
             else

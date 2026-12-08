@@ -242,11 +242,11 @@ architecture rtl of drain_pipe is
         state : unit_state_t;
         asked : std_logic;
 
-        want_rank  : std_logic;
-        want_rec   : std_logic;
-        rank_addr  : unsigned(31 downto 0);
-        rank_split : std_logic;
-        rec_entry  : entry_t;
+        want_rank   : std_logic;
+        want_rec    : std_logic;
+        rank_offset : unsigned(31 downto 0);  -- the address less the rank's base
+        rank_split  : std_logic;
+        rec_entry   : entry_t;
 
         kind      : std_logic_vector(2 downto 0);
         addr      : unsigned(31 downto 0);
@@ -269,27 +269,27 @@ architecture rtl of drain_pipe is
     end record;
 
     constant UNIT_IDLE : unit_t := (
-        state      => U_IDLE,
-        asked      => '0',
-        want_rank  => '0',
-        want_rec   => '0',
-        rank_addr  => (others => '0'),
-        rank_split => '0',
-        rec_entry  => (others => '0'),
-        kind       => (others => '0'),
-        addr       => (others => '0'),
-        go_target  => (others => '0'),
-        go_ends    => '0',
-        cut        => SPOT_NONE,
-        rk_ok      => '0',
-        rk_j       => (others => '0'),
-        rk_start   => '0',
-        run_sends  => (others => '0'),
-        cut_after  => (others => '0'),
-        it_first   => (others => '0'),
-        it_last    => (others => '0'),
-        it_sends   => (others => '0'),
-        it_resumed => '0'
+        state       => U_IDLE,
+        asked       => '0',
+        want_rank   => '0',
+        want_rec    => '0',
+        rank_offset => (others => '0'),
+        rank_split  => '0',
+        rec_entry   => (others => '0'),
+        kind        => (others => '0'),
+        addr        => (others => '0'),
+        go_target   => (others => '0'),
+        go_ends     => '0',
+        cut         => SPOT_NONE,
+        rk_ok       => '0',
+        rk_j        => (others => '0'),
+        rk_start    => '0',
+        run_sends   => (others => '0'),
+        cut_after   => (others => '0'),
+        it_first    => (others => '0'),
+        it_last     => (others => '0'),
+        it_sends    => (others => '0'),
+        it_resumed  => '0'
     );
 
     -- The event walks atoms
@@ -379,6 +379,7 @@ architecture rtl of drain_pipe is
     signal turn        : natural range 0 to WALKERS - 1;  -- the walker of the next event
     signal next_early  : std_logic;                       -- the next event may start at once
     signal next_target : unsigned(31 downto 0);           -- at the target of the last one
+    signal next_offset : unsigned(31 downto 0);           -- the target less the rank's base
     signal take        : std_logic;
     signal take_early  : std_logic;
     signal too_large   : std_logic;
@@ -387,15 +388,15 @@ architecture rtl of drain_pipe is
     signal rec_grant  : std_logic_vector(WALKERS - 1 downto 0);
     signal unit_grant : std_logic;
 
-    signal rank_s_valid : std_logic;
-    signal rank_s_tag   : natural range 0 to TAGS - 1;
-    signal rank_s_addr  : unsigned(31 downto 0);
-    signal rank_s_split : std_logic;
-    signal rank_m_valid : std_logic;
-    signal rank_m_tag   : natural range 0 to TAGS - 1;
-    signal rank_m_ok    : std_logic;
-    signal rank_m_entry : unsigned(31 downto 0);
-    signal rank_m_start : std_logic;
+    signal rank_s_valid  : std_logic;
+    signal rank_s_tag    : natural range 0 to TAGS - 1;
+    signal rank_s_offset : unsigned(31 downto 0);
+    signal rank_s_split  : std_logic;
+    signal rank_m_valid  : std_logic;
+    signal rank_m_tag    : natural range 0 to TAGS - 1;
+    signal rank_m_ok     : std_logic;
+    signal rank_m_entry  : unsigned(31 downto 0);
+    signal rank_m_start  : std_logic;
 
     signal runs_s_valid : std_logic_vector(RECORD_PORTS - 1 downto 0);
     signal runs_s_tag   : tag_array_t(0 to RECORD_PORTS - 1);
@@ -406,6 +407,8 @@ architecture rtl of drain_pipe is
     signal runs_m_run   : run_array_t(0 to RECORD_PORTS - 1);
 
     signal rank_we, runs_we : std_logic;
+    signal rank_read        : std_logic;
+    signal runs_reads       : std_logic_vector(RECORD_PORTS - 1 downto 0);
 
     -- token
     signal tok_at     : natural range 0 to WALKERS - 1;  -- the walker of the next event to give
@@ -464,7 +467,6 @@ begin
         )
         port map (
             aclk        => aclk,
-            i_rank_base => i_rank_base,
             i_rank_size => i_rank_size,
             i_entries   => i_entries,
             i_we        => rank_we,
@@ -473,7 +475,7 @@ begin
             i_data      => i_table_data,
             s_valid     => rank_s_valid,
             s_tag       => rank_s_tag,
-            s_addr      => rank_s_addr,
+            s_offset    => rank_s_offset,
             s_split     => rank_s_split,
             m_valid     => rank_m_valid,
             m_tag       => rank_m_tag,
@@ -532,10 +534,12 @@ begin
                 turn        <= 0;
                 next_early  <= '0';
                 next_target <= (others => '0');
+                next_offset <= (others => '0');
                 events      <= (others => '0');
             elsif take = '1' then
                 turn        <= (turn + 1) mod WALKERS;
                 next_target <= unsigned(s_event_tdata(31 downto 0));
+                next_offset <= unsigned(s_event_tdata(31 downto 0)) - i_rank_base;
                 events      <= sat_inc(events);
                 if ends_taken(s_event_tdata) then
                     next_early <= '1';
@@ -567,7 +571,7 @@ begin
     -- grant: the rank to the token unit, else to an event starting early as it is taken (take
     -- waits for the unit); the records to the unit, then the walkers from the token's on
 
-    grant : process(wk, u, tok_at, take_early, turn, next_target)
+    grant : process(wk, u, tok_at, take_early, turn, next_offset)
         variable want_rec  : std_logic_vector(WALKERS - 1 downto 0);
         variable g, recs   : std_logic_vector(WALKERS - 1 downto 0);
         variable entry     : entry_t;
@@ -579,14 +583,14 @@ begin
 
         rank_s_split <= '0';
         if u.want_rank = '1' then
-            rank_s_valid <= '1';
-            rank_s_tag   <= UNIT;
-            rank_s_addr  <= u.rank_addr;
-            rank_s_split <= u.rank_split;
+            rank_s_valid  <= '1';
+            rank_s_tag    <= UNIT;
+            rank_s_offset <= u.rank_offset;
+            rank_s_split  <= u.rank_split;
         else
-            rank_s_valid     <= take_early;
-            rank_s_tag       <= turn;
-            rank_s_addr      <= next_target;
+            rank_s_valid  <= take_early;
+            rank_s_tag    <= turn;
+            rank_s_offset <= next_offset;
         end if;
 
         -- the unit on the first port when it reads, the walkers on the rest
@@ -620,20 +624,23 @@ begin
         unit_grant <= u.want_rank or u.want_rec;
     end process;
 
+    -- counted a cycle late, from registered copies of the reads
     count_reads : process(aclk)
         variable n : natural range 0 to RECORD_PORTS;
     begin
         if rising_edge(aclk) then
+            rank_read  <= rank_s_valid;
+            runs_reads <= runs_s_valid;
             if aresetn = '0' then
                 lookups <= (others => '0');
                 records <= (others => '0');
             else
-                if rank_s_valid = '1' then
+                if rank_read = '1' then
                     lookups <= sat_inc(lookups);
                 end if;
                 n := 0;
                 for p in 0 to RECORD_PORTS - 1 loop
-                    if runs_s_valid(p) = '1' then
+                    if runs_reads(p) = '1' then
                         n := n + 1;
                     end if;
                 end loop;
@@ -928,11 +935,11 @@ begin
         procedure read_rank(state : unit_state_t; addr : unsigned(31 downto 0);
                             split : std_logic) is
         begin
-            v.state      := state;
-            v.asked      := '0';
-            v.want_rank  := '1';
-            v.rank_addr  := addr;
-            v.rank_split := split;
+            v.state       := state;
+            v.asked       := '0';
+            v.want_rank   := '1';
+            v.rank_offset := addr - i_rank_base;
+            v.rank_split  := split;
         end procedure;
 
         procedure read_rec(state : unit_state_t; entry : entry_t) is
