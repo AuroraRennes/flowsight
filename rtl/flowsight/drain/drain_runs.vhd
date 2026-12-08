@@ -44,6 +44,10 @@ end entity;
 
 architecture rtl of drain_runs is
 
+    -- Entry numbers, 0 to MAX_ENTRIES
+    constant ENTRY_BITS : positive := clog2(MAX_ENTRIES + 1);
+    subtype entry_t is unsigned(ENTRY_BITS - 1 downto 0);
+
     type word_array_t is array (natural range <>) of std_logic_vector(16 downto 0);
     signal mem : word_array_t(0 to MAX_ENTRIES - 1);
 
@@ -56,11 +60,11 @@ architecture rtl of drain_runs is
         tag    : natural range 0 to TAGS - 1;
         hit    : std_logic_vector(TAGS - 1 downto 0);  -- the tag, one-hot, when valid
         word   : std_logic_vector(16 downto 0);
-        entry  : unsigned(31 downto 0);                -- the entry read
-        succ   : unsigned(31 downto 0);                -- the entry after it
+        entry  : entry_t;                              -- the entry read
+        succ   : entry_t;                              -- the entry after it
         room   : unsigned(6 downto 0);                 -- the table's entries after it, up to 64
-        last   : unsigned(31 downto 0);                -- the answer's, set by the last stage
-        next_k : unsigned(31 downto 0);
+        last   : entry_t;                              -- the answer's, set by the last stage
+        next_k : entry_t;
         off    : std_logic;
     end record;
 
@@ -76,8 +80,8 @@ architecture rtl of drain_runs is
         tag   : natural range 0 to TAGS - 1;
         held  : boolean;
         entry : natural range 0 to MAX_ENTRIES - 1;
-        full  : unsigned(31 downto 0);  -- the entry asked for
-        succ  : unsigned(31 downto 0);
+        full  : entry_t;  -- the entry asked for
+        succ  : entry_t;
         room  : unsigned(6 downto 0);
     end record;
 
@@ -108,7 +112,7 @@ begin
 
     -- The request, then the read, then LATENCY - 2 stages, per port; the last one adds the length
     read : process(aclk)
-        variable left : unsigned(32 downto 0);
+        variable left : unsigned(ENTRY_BITS downto 0);
         variable len  : unsigned(5 downto 0);
     begin
         if rising_edge(aclk) then
@@ -117,10 +121,11 @@ begin
                 reqs(p).tag   <= s_tag(p);
                 reqs(p).held  <= s_entry(p) < MAX_ENTRIES;
                 reqs(p).entry <= to_integer(s_entry(p) mod MAX_ENTRIES);
-                reqs(p).full  <= s_entry(p);
-                reqs(p).succ  <= s_entry(p) + 1;
-                left := ('0' & i_entries) - ('0' & s_entry(p)) - 1;
-                if left(32) = '1' then  -- the entry is past the table
+                reqs(p).full  <= resize(s_entry(p), ENTRY_BITS);
+                reqs(p).succ  <= resize(s_entry(p), ENTRY_BITS) + 1;
+                left := ('0' & resize(i_entries, ENTRY_BITS))
+                        - ('0' & resize(s_entry(p), ENTRY_BITS)) - 1;
+                if left(ENTRY_BITS) = '1' then  -- the entry is past the table
                     reqs(p).room <= (others => '0');
                 elsif left > 64 then
                     reqs(p).room <= to_unsigned(64, 7);
@@ -166,8 +171,8 @@ begin
         m_hit((p + 1) * TAGS - 1 downto p * TAGS) <= pipes(p)(LATENCY - 2).hit;
         m_run(p).length <= unsigned(pipes(p)(LATENCY - 2).word(5 downto 0));
         m_run(p).sends  <= unsigned(pipes(p)(LATENCY - 2).word(16 downto 6));
-        m_run(p).last   <= pipes(p)(LATENCY - 2).last;
-        m_run(p).next_k <= pipes(p)(LATENCY - 2).next_k;
+        m_run(p).last   <= resize(pipes(p)(LATENCY - 2).last, 32);
+        m_run(p).next_k <= resize(pipes(p)(LATENCY - 2).next_k, 32);
         m_run(p).off    <= pipes(p)(LATENCY - 2).off;
     end generate;
 

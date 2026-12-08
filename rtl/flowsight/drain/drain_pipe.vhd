@@ -80,6 +80,7 @@ entity drain_pipe is
         o_report_code  : out std_logic_vector(3 downto 0);
         o_report_addr  : out unsigned(31 downto 0);  -- an address, or an entry for REPORT_OFF_TABLE
         o_idle         : out std_logic;              -- waiting for an event
+        o_too_large    : out std_logic;              -- i_entries past MAX_ENTRIES: no event taken
 
         -- Counters, saturating, cleared on reset
         o_events          : out unsigned(31 downto 0);
@@ -95,6 +96,10 @@ end entity;
 
 architecture rtl of drain_pipe is
 
+    -- Entry numbers, 0 to MAX_ENTRIES (the rank's end answers i_entries)
+    constant ENTRY_BITS : positive := clog2(MAX_ENTRIES + 1);
+    subtype entry_t is unsigned(ENTRY_BITS - 1 downto 0);
+
     type state_t is (
         S_FREE, S_TOKEN, S_GO, S_RUN,
         S_CUT_SPLIT, S_CUT_RUN, S_CUT_AFTER, S_CUT_OWN,
@@ -105,7 +110,7 @@ architecture rtl of drain_pipe is
     type spot_t is record
         valid    : std_logic;
         tracked  : std_logic;
-        k        : unsigned(31 downto 0);
+        k        : entry_t;
         resumed  : std_logic;              -- an exception cut the entry, the item before took it
         taken    : unsigned(15 downto 0);  -- the entry's own sends, when resumed
         addr     : unsigned(31 downto 0);
@@ -116,12 +121,12 @@ architecture rtl of drain_pipe is
     constant SPOT_NONE : spot_t := ('0', '0', (others => '0'), '0', (others => '0'), (others => '0'),
                                     '0', '0');
 
-    function spot_at(k : unsigned(31 downto 0)) return spot_t is
+    function spot_at(k : unsigned) return spot_t is
         variable s : spot_t := SPOT_NONE;
     begin
         s.valid   := '1';
         s.tracked := '1';
-        s.k       := k;
+        s.k       := resize(k, ENTRY_BITS);
         return s;
     end function;
 
@@ -167,7 +172,7 @@ architecture rtl of drain_pipe is
         want_rec   : std_logic;
         rank_addr  : unsigned(31 downto 0);
         rank_split : std_logic;
-        rec_entry  : unsigned(31 downto 0);
+        rec_entry  : entry_t;
 
         -- The event
         kind   : std_logic_vector(2 downto 0);
@@ -191,8 +196,8 @@ architecture rtl of drain_pipe is
 
         -- The item
         it_started : std_logic;
-        it_first   : unsigned(31 downto 0);
-        it_last    : unsigned(31 downto 0);
+        it_first   : entry_t;
+        it_last    : entry_t;
         it_sends   : unsigned(31 downto 0);
         it_resumed : std_logic;
 
@@ -202,7 +207,7 @@ architecture rtl of drain_pipe is
 
         -- The exception's split and run
         rk_ok     : std_logic;
-        rk_j      : unsigned(31 downto 0);  -- the entry the exception falls in
+        rk_j      : entry_t;                -- the entry the exception falls in
         rk_start  : std_logic;              -- at its start
         run_sends : unsigned(10 downto 0);  -- the run's, from the cut entry
         cut_after : unsigned(10 downto 0);  -- the run's after the block the exception falls in
@@ -387,6 +392,7 @@ architecture rtl of drain_pipe is
     signal runs_m_run   : run_array_t(0 to RECORD_PORTS - 1);
 
     signal rank_we, runs_we : std_logic;
+    signal too_large        : std_logic;
 
     -- give
     signal tok_at     : natural range 0 to WALKERS - 1;  -- the walker of the next event to give
@@ -439,9 +445,10 @@ begin
 
     rank : entity work.drain_rank
         generic map (
-            MAX_GROUPS => MAX_GROUPS,
-            TAGS       => WALKERS,
-            LATENCY    => RANK_LATENCY
+            MAX_GROUPS  => MAX_GROUPS,
+            MAX_ENTRIES => MAX_ENTRIES,
+            TAGS        => WALKERS,
+            LATENCY     => RANK_LATENCY
         )
         port map (
             aclk        => aclk,
@@ -500,8 +507,8 @@ begin
 
     -- take: the next event to the walker whose turn it is, when free
 
-    s_event_tready <= '1' when wk(turn).state = S_FREE else '0';
-    take           <= s_event_tvalid when wk(turn).state = S_FREE else '0';
+    s_event_tready <= '1' when wk(turn).state = S_FREE and too_large = '0' else '0';
+    take           <= s_event_tvalid when wk(turn).state = S_FREE and too_large = '0' else '0';
     take_early     <= take and next_early when walks(s_event_tdata) else '0';
 
     take_events : process(aclk)
@@ -525,6 +532,24 @@ begin
         end if;
     end process;
 
+    -- Set out of reset when the tables hold more entries than the drain numbers: no event taken
+    check_size : process(aclk)
+    begin
+        if rising_edge(aclk) then
+            if aresetn = '0' then
+                too_large <= '0';
+            elsif i_entries > MAX_ENTRIES then
+                too_large <= '1';
+            end if;
+        end if;
+    end process;
+
+    o_too_large <= too_large;
+
+    assert not (rising_edge(aclk) and aresetn = '1' and s_event_tvalid = '1'
+                and i_entries > MAX_ENTRIES)
+        report "drain_pipe: i_entries is past MAX_ENTRIES" severity failure;
+
     -- grant: the reads asked for, oldest event first: the token's walker, then on in rotation.
     -- An early event, younger than all others, asks as it is taken.
 
@@ -534,7 +559,7 @@ begin
         variable g, recs   : std_logic_vector(WALKERS - 1 downto 0);
         variable addr      : unsigned(31 downto 0);
         variable split     : std_logic;
-        variable entry     : unsigned(31 downto 0);
+        variable entry     : entry_t;
     begin
         for w in 0 to WALKERS - 1 loop
             want_rank(w) := wk(w).want_rank;
@@ -580,7 +605,7 @@ begin
                 runs_s_valid(p) <= '1';
             end if;
             runs_s_tag(p)   <= index_of(g);
-            runs_s_entry(p) <= entry;
+            runs_s_entry(p) <= resize(entry, 32);
         end loop;
         rec_grant <= recs;
     end process;
@@ -620,14 +645,14 @@ begin
             variable got_run  : boolean;
             variable run      : run_t;
             variable e        : std_logic;
-            variable last     : unsigned(31 downto 0);
-            variable k, j     : unsigned(31 downto 0);
+            variable last     : entry_t;
+            variable k, j     : entry_t;
             variable res      : resume_t;
 
-            procedure report_lost(code : std_logic_vector(3 downto 0); addr : unsigned(31 downto 0)) is
+            procedure report_lost(code : std_logic_vector(3 downto 0); addr : unsigned) is
             begin
                 assert v.nreports < 4 report "drain_pipe: more than 4 reports in an event" severity failure;
-                v.reports(v.nreports) := (code, addr);
+                v.reports(v.nreports) := (code, resize(addr, 32));
                 v.nreports            := v.nreports + 1;
             end procedure;
 
@@ -646,7 +671,7 @@ begin
                 read(S_GO);
             end procedure;
 
-            procedure give(first, last : unsigned(31 downto 0); sends : unsigned; resumed : std_logic) is
+            procedure give(first, last : entry_t; sends : unsigned; resumed : std_logic) is
             begin
                 v.it_started := '1';
                 v.it_first   := first;
@@ -793,8 +818,8 @@ begin
 
                     case r.state is
 
-                        when S_FREE =>  -- free: take is s_event_tvalid
-                            if s_event_tvalid = '1' and turn = w then
+                        when S_FREE =>  -- take is s_event_tvalid, the tables fitting
+                            if s_event_tvalid = '1' and too_large = '0' and turn = w then
                                 v.kind  := s_event_tdata(63 downto 61);
                                 v.count := unsigned(s_event_tdata(60 downto 56));
                                 v.bits  := s_event_tdata(55 downto 32);
@@ -848,7 +873,7 @@ begin
                         when S_RUN =>
                             if got_run then
                                 k    := r.where.k;
-                                last := run.last;
+                                last := resize(run.last, ENTRY_BITS);
                                 if r.it_started = '0' then
                                     v.it_started := '1';
                                     v.it_first   := k;
@@ -878,7 +903,7 @@ begin
                         when S_CUT_SPLIT =>
                             if got_rank then
                                 v.rk_ok    := rank_m_ok;
-                                v.rk_j     := rank_m_entry;
+                                v.rk_j     := resize(rank_m_entry, ENTRY_BITS);
                                 v.rk_start := rank_m_start;
                                 read(S_CUT_RUN);
                             end if;
@@ -887,7 +912,7 @@ begin
                             if got_run then
                                 k           := r.cut.k;
                                 j           := r.rk_j;
-                                last        := run.last;
+                                last        := resize(run.last, ENTRY_BITS);
                                 v.run_sends := run.sends;
                                 if r.rk_ok = '1' and r.rk_start = '1'
                                    and ((k < j and j <= last) or (j = k and r.cut.resumed = '0')) then
@@ -959,7 +984,7 @@ begin
                     -- Chosen from the state left, not the one entered: only registers on the way
                     case r.state is
                         when S_FREE =>
-                            if s_event_tvalid = '1' and turn = w then
+                            if s_event_tvalid = '1' and too_large = '0' and turn = w then
                                 v.rank_addr := next_target;
                             else
                                 v.rank_addr := tok_where.addr;
@@ -980,10 +1005,10 @@ begin
                     case r.state is
                         when S_RUN =>
                             if got_run then
-                                v.rec_entry := run.next_k;
+                                v.rec_entry := resize(run.next_k, ENTRY_BITS);
                             end if;
                         when S_GO =>
-                            v.rec_entry := rank_m_entry;
+                            v.rec_entry := resize(rank_m_entry, ENTRY_BITS);
                         when S_TOKEN =>
                             v.rec_entry := tok_where.k;
                         when others =>
@@ -1006,7 +1031,8 @@ begin
 
     m_item_tvalid <= give_item;
     item_flags    <= (0 => holder.it_resumed, others => '0');
-    m_item_tdata  <= std_logic_vector(holder.it_first) & std_logic_vector(holder.it_last)
+    m_item_tdata  <= std_logic_vector(resize(holder.it_first, 32))
+                     & std_logic_vector(resize(holder.it_last, 32))
                      & std_logic_vector(holder.it_sends) & item_flags;
 
     free : process(wk)

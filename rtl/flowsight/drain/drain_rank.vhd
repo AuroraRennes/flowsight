@@ -21,9 +21,10 @@ use work.drain_pkg.all;
 
 entity drain_rank is
     generic (
-        MAX_GROUPS : positive := 2 ** 14;  -- groups of 64 instructions
-        TAGS       : positive := 8;
-        LATENCY    : positive := 3         -- cycles from a request to its answer, at least 3
+        MAX_GROUPS  : positive := 2 ** 14;  -- groups of 64 instructions
+        MAX_ENTRIES : positive := 2 ** 17;  -- the entries an answer can number
+        TAGS        : positive := 8;
+        LATENCY     : positive := 3         -- cycles from a request to its answer, at least 3
     );
     port (
         aclk : in std_logic;
@@ -53,6 +54,9 @@ entity drain_rank is
 end entity;
 
 architecture rtl of drain_rank is
+
+    -- Entry numbers, 0 to MAX_ENTRIES
+    constant ENTRY_BITS : positive := clog2(MAX_ENTRIES + 1);
 
     type bits_array_t is array (natural range <>) of std_logic_vector(63 downto 0);
     type count_array_t is array (natural range <>) of unsigned(31 downto 0);
@@ -197,7 +201,7 @@ begin
         variable starts : std_logic;
         variable n      : unsigned(6 downto 0);  -- the bits counted
         variable lo     : signed(8 downto 0);    -- the count's low 7 bits plus n, less a split's 1
-        variable hi     : unsigned(24 downto 0);
+        variable hi     : unsigned(ENTRY_BITS - 8 downto 0);
     begin
         if rising_edge(aclk) then
             last   := stages(LATENCY - 3);
@@ -225,13 +229,13 @@ begin
                     if last.split = '1' then
                         lo := lo - 1;
                     end if;
-                    hi := last.count(31 downto 7);
+                    hi := last.count(ENTRY_BITS - 1 downto 7);
                     if lo < 0 then
                         hi := hi - 1;
                     elsif lo > 127 then
                         hi := hi + 1;
                     end if;
-                    ans.entry <= hi & unsigned(lo(6 downto 0));
+                    ans.entry <= resize(hi & unsigned(lo(6 downto 0)), 32);
                     if last.split = '1' then
                         ans.ok <= '1';
                     else
