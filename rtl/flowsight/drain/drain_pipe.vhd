@@ -169,10 +169,6 @@ architecture rtl of drain_pipe is
         rank_split : std_logic;
         rec_entry  : unsigned(31 downto 0);
 
-        -- From where.k a cycle late, ready before its record comes: S_RUN adds once
-        next_k : unsigned(31 downto 0);  -- where.k + 1
-        room   : signed(32 downto 0);    -- the entries after where.k
-
         -- The event
         kind   : std_logic_vector(2 downto 0);
         count  : unsigned(4 downto 0);
@@ -220,8 +216,6 @@ architecture rtl of drain_pipe is
         rank_addr  => (others => '0'),
         rank_split => '0',
         rec_entry  => (others => '0'),
-        next_k     => (others => '0'),
-        room       => (others => '0'),
         kind       => (others => '0'),
         count      => (others => '0'),
         bits       => (others => '0'),
@@ -477,17 +471,18 @@ begin
             LATENCY     => RECORD_LATENCY
         )
         port map (
-            aclk    => aclk,
-            i_we    => runs_we,
-            i_addr  => i_table_addr,
-            i_data  => i_table_data(16 downto 0),
-            s_valid => runs_s_valid,
-            s_tag   => runs_s_tag,
-            s_entry => runs_s_entry,
-            m_valid => runs_m_valid,
-            m_tag   => runs_m_tag,
-            m_hit   => runs_m_hit,
-            m_run   => runs_m_run
+            aclk      => aclk,
+            i_entries => i_entries,
+            i_we      => runs_we,
+            i_addr    => i_table_addr,
+            i_data    => i_table_data(16 downto 0),
+            s_valid   => runs_s_valid,
+            s_tag     => runs_s_tag,
+            s_entry   => runs_s_entry,
+            m_valid   => runs_m_valid,
+            m_tag     => runs_m_tag,
+            m_hit     => runs_m_hit,
+            m_run     => runs_m_run
         );
 
     skips : process(aclk)
@@ -627,7 +622,6 @@ begin
             variable e        : std_logic;
             variable last     : unsigned(31 downto 0);
             variable k, j     : unsigned(31 downto 0);
-            variable beyond   : unsigned(31 downto 0);  -- the entry after a run
             variable res      : resume_t;
 
             procedure report_lost(code : std_logic_vector(3 downto 0); addr : unsigned(31 downto 0)) is
@@ -854,8 +848,7 @@ begin
                         when S_RUN =>
                             if got_run then
                                 k    := r.where.k;
-                                last := k + resize(run.length, 32);
-                                beyond := r.next_k + resize(run.length, 32);  -- last + 1
+                                last := run.last;
                                 if r.it_started = '0' then
                                     v.it_started := '1';
                                     v.it_first   := k;
@@ -863,13 +856,12 @@ begin
                                 end if;
                                 v.it_sends := r.it_sends + resize(run.sends, 32) - resize(r.where.taken, 32);
                                 v.it_last  := last;
-                                if e = '0' and resize(signed('0' & run.length), 33) >= r.room then
-                                    -- last + 1 >= i_entries
+                                if e = '0' and run.off = '1' then
                                     report_lost(REPORT_OFF_TABLE, last);
                                     v.where := SPOT_NONE;
                                     v.state := S_DONE;
                                 elsif e = '0' then
-                                    v.where := spot_at(beyond);
+                                    v.where := spot_at(run.next_k);
                                     after_atom;
                                 elsif r.kind = KIND_BRANCH and r.atom_i = r.count - 1 then
                                     v.where := spot_owed(r.addr);
@@ -895,7 +887,7 @@ begin
                             if got_run then
                                 k           := r.cut.k;
                                 j           := r.rk_j;
-                                last        := k + resize(run.length, 32);
+                                last        := run.last;
                                 v.run_sends := run.sends;
                                 if r.rk_ok = '1' and r.rk_start = '1'
                                    and ((k < j and j <= last) or (j = k and r.cut.resumed = '0')) then
@@ -988,7 +980,7 @@ begin
                     case r.state is
                         when S_RUN =>
                             if got_run then
-                                v.rec_entry := r.next_k + resize(run.length, 32);
+                                v.rec_entry := run.next_k;
                             end if;
                         when S_GO =>
                             v.rec_entry := rank_m_entry;
@@ -997,10 +989,6 @@ begin
                         when others =>
                             v.rec_entry := record_entry(v);
                     end case;
-
-                    -- A record comes at least 2 cycles after where.k is set
-                    v.next_k := r.where.k + 1;
-                    v.room   := signed('0' & i_entries) - signed('0' & r.where.k) - 1;
 
                     wk(w) <= v;
                 end if;

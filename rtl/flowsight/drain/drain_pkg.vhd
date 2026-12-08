@@ -90,10 +90,13 @@ package drain_pkg is
     constant TABLE_RANK_COUNTS : std_logic_vector(1 downto 0) := "01";
     constant TABLE_RUNS        : std_logic_vector(1 downto 0) := "10";
 
-    -- A run record: the entries after this one in its run, and the run's sends
+    -- A run record as drain_runs answers it: the record, and from it and the entry read
     type run_t is record
-        length : unsigned(5 downto 0);
-        sends  : unsigned(10 downto 0);
+        length : unsigned(5 downto 0);   -- the entries after this one in its run
+        sends  : unsigned(10 downto 0);  -- the run's sends
+        last   : unsigned(31 downto 0);  -- the run's last entry
+        next_k : unsigned(31 downto 0);  -- the entry after it
+        off    : std_logic;              -- the entry after it is past the table
     end record;
 
     -- The record read ports of drain_runs, each answer tagged with its walker
