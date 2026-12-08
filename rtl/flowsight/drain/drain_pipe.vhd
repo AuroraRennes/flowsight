@@ -179,7 +179,9 @@ architecture rtl of drain_pipe is
         count  : unsigned(4 downto 0);
         bits   : std_logic_vector(23 downto 0);
         addr   : unsigned(31 downto 0);
-        atom_i : unsigned(4 downto 0);
+        atoms     : std_logic_vector(23 downto 0);  -- bits from the atom walked on, shifted down
+        left      : unsigned(4 downto 0);           -- the atoms from it on
+        last_atom : std_logic;                      -- it is the last
 
         early     : std_logic;              -- started at the branch target, before the token
         early_rep : natural range 0 to 4;   -- reports of that target's lookup
@@ -225,7 +227,9 @@ architecture rtl of drain_pipe is
         count      => (others => '0'),
         bits       => (others => '0'),
         addr       => (others => '0'),
-        atom_i     => (others => '0'),
+        atoms      => (others => '0'),
+        left       => (others => '0'),
+        last_atom  => '0',
         early      => '0',
         early_rep  => 0,
         target     => (others => '0'),
@@ -681,13 +685,13 @@ begin
                 v.state      := S_DONE;
             end procedure;
 
-            -- The atom atom_i from where: a record in a block, else the remaining atoms at once
+            -- The atom from where: a record in a block, else the remaining atoms at once
             procedure at_atom is
             begin
                 if v.where.valid = '1' and v.where.tracked = '1' then
                     read(S_RUN);
                 else
-                    v.untracked := v.untracked + resize(v.count - v.atom_i, 6);
+                    v.untracked := v.untracked + resize(v.left, 6);
                     if v.kind = KIND_BRANCH then
                         v.where := spot_owed(v.addr);
                     end if;
@@ -697,10 +701,14 @@ begin
 
             procedure after_atom is
             begin
-                if v.atom_i = v.count - 1 then
+                if v.last_atom = '1' then
                     v.state := S_DONE;
                 else
-                    v.atom_i := v.atom_i + 1;
+                    v.atoms := '0' & v.atoms(23 downto 1);
+                    v.left  := v.left - 1;
+                    if v.left = 1 then
+                        v.last_atom := '1';
+                    end if;
                     at_atom;
                 end if;
             end procedure;
@@ -766,7 +774,12 @@ begin
 
             procedure fresh is
             begin
-                v.atom_i     := (others => '0');
+                v.atoms      := v.bits;
+                v.left       := v.count;
+                v.last_atom  := '0';
+                if v.count = 1 then
+                    v.last_atom := '1';
+                end if;
                 v.it_started := '0';
                 v.it_sends   := (others => '0');
                 v.nreports   := 0;
@@ -810,11 +823,7 @@ begin
                         v.asked := '1';
                     end if;
 
-                    if r.atom_i < 24 then
-                        e := r.bits(to_integer(r.atom_i));
-                    else
-                        e := '0';
-                    end if;
+                    e := r.atoms(0);
 
                     case r.state is
 
@@ -888,7 +897,7 @@ begin
                                 elsif e = '0' then
                                     v.where := spot_at(run.next_k);
                                     after_atom;
-                                elsif r.kind = KIND_BRANCH and r.atom_i = r.count - 1 then
+                                elsif r.kind = KIND_BRANCH and r.last_atom = '1' then
                                     v.where := spot_owed(r.addr);
                                     after_atom;
                                 else
