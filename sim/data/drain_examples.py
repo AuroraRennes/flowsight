@@ -141,7 +141,7 @@ CASES = {
 def main() -> None:
     out = Path(sys.argv[1])
     for name, (cases_table, events) in CASES.items():
-        drain = write(out / name, cases_table, events)
+        drain, _ = write(out / name, cases_table, events)
         print(f"{name}: {len(events)} events, {len(drain.visits)} visits, {len(drain.sends)} sends, "
               f"{len(drain.reports)} reports")
     (out / "drain_cases.txt").write_text("".join(f"{name}\n" for name in CASES))
