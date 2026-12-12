@@ -62,6 +62,18 @@ The cases in `sim/data/` are small hand-made programs, written by `sim/data/drai
 InSight's environment. A traced program gives a case with
 `insight drain <elf> <trace> --testbench <prefix>`; `GENERICS="CASES=<list>"` runs other cases.
 
+### AXI memory model
+
+`sim/axi_mem.vhd` stands in for the PL DDR4 in the back end's testbench: a sparse memory of 64-byte
+lines behind two AXI4 slave ports, the annotation port (read only) and the shadow port, each
+answering one aligned 64-byte beat inside its area after `LATENCY` cycles (plus up to `JITTER`),
+with optional ready gaps; any other access stops the simulation. `axi_mem_tb` tests it:
+
+```bash
+make PROJECT=flowsight sim TB=axi_mem_tb SIM_TIME=all
+make PROJECT=flowsight sim TB=axi_mem_tb SIM_TIME=all GENERICS="JITTER=13 READY_GAPS=true SEED=7"
+```
+
 ### Block design
 
 - **Zynq MPSoC:** trace over EMIO, 32-bit; `pl_clk0` (250 MHz) is both the PL trace clock and the
