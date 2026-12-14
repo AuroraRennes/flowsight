@@ -74,6 +74,20 @@ make PROJECT=flowsight sim TB=axi_mem_tb SIM_TIME=all
 make PROJECT=flowsight sim TB=axi_mem_tb SIM_TIME=all GENERICS="JITTER=13 READY_GAPS=true SEED=7"
 ```
 
+### Back end
+
+`rtl/flowsight/backend/backend.vhd` runs each block's annotation words on the register and memory
+tags; only its ports exist so far. `backend_tb` runs it on the cases listed in
+`sim/data/backend_cases.txt`, with `axi_mem` as its memory, and for now checks that each case's files
+agree with each other:
+
+```bash
+make PROJECT=flowsight sim TB=backend_tb SIM_TIME=all
+```
+
+The hand cases are copied from their build directory by `sim/data/backend_cases.sh <build directory>`
+(`--check` reports the files that differ); `GENERICS="CASES=<list>"` runs other cases.
+
 ### Block design
 
 - **Zynq MPSoC:** trace over EMIO, 32-bit; `pl_clk0` (250 MHz) is both the PL trace clock and the
