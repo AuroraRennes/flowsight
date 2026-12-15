@@ -4,8 +4,9 @@ use ieee.numeric_std.all;
 
 -- Back end package
 --
--- Constants shared by the back end and its testbench: status codes, reply
--- kinds, syscall record operations and the register tag layout.
+-- Constants shared by the back end and its testbench: status codes, the word
+-- queue's slots, reply kinds, syscall record operations and the register tag
+-- layout.
 
 package backend_pkg is
 
@@ -16,6 +17,16 @@ package backend_pkg is
     constant FAIL_SHADOW  : std_logic_vector(3 downto 0) := x"3";  -- shadow area exhausted
     constant FAIL_REPORT  : std_logic_vector(3 downto 0) := x"4";  -- a drain report
     constant FAIL_UNKNOWN : std_logic_vector(3 downto 0) := x"5";  -- a block with no record
+    constant FAIL_RECORD  : std_logic_vector(3 downto 0) := x"6";  -- an inconsistent record
+    constant FAIL_BUS     : std_logic_vector(3 downto 0) := x"7";  -- an error response on a read
+
+    -- Word queue slots, fetch to execute. Bits 65:64 hold the kind. A header: the entry (63:32),
+    -- its send count (31:26) and word count (25:0), then that many words (31:0). A failure: the
+    -- entry (63:32) and the code (3:0), the last slot fetch pushes.
+    constant SLOT_BITS    : natural := 66;
+    constant SLOT_WORD    : std_logic_vector(1 downto 0) := "00";
+    constant SLOT_HEADER  : std_logic_vector(1 downto 0) := "01";
+    constant SLOT_FAILURE : std_logic_vector(1 downto 0) := "10";
 
     -- Reply kinds, bits 65:64 of a reply (bits 63:0: the first tagged address)
     constant REPLY_CLEAN   : std_logic_vector(1 downto 0) := "00";
