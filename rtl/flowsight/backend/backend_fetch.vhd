@@ -19,7 +19,8 @@ use work.backend_pkg.all;
 --
 -- An item's first entry is skipped when resumed (the item before took that
 -- block whole). An entry at or past i_entries, a record ending before its start
--- or past i_annot_words and an error response stop fetch after a failure slot.
+-- or past i_annot_words or with more than MAX_SENDS sends, and an error response
+-- stop fetch after a failure slot.
 -- A reset command, served once fetch is idle or stopped, clears the cache.
 --
 -- States: F_CLEAR (cache valid bits), F_IDLE, then per entry F_ENTRY F_RECORD
@@ -313,7 +314,8 @@ begin
                     count  <= stop - start;
                     cur    <= start;
                     stop_w <= stop;
-                    if stop < start or stop > i_annot_words then
+                    if stop < start or stop > i_annot_words
+                        or unsigned(rec_a(31 downto 26)) > MAX_SENDS then
                         fail(FAIL_RECORD);
                     else
                         state <= F_HEADER;

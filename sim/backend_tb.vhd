@@ -33,14 +33,15 @@ use work.backend_pkg.all;
 --
 -- CORRUPT alters each case after loading: "entry" extends the middle item past
 -- the last entry, "record" moves the record after the middle block's (or its
--- own, on the last entry) past the words,
+-- own, on the last entry) past the words, "sends" gives the middle block one send
+-- more than MAX_SENDS,
 -- "bus" cuts the annotation area at the line boundary at or after the middle
 -- word (axi_mem answers SLVERR past it). The stream then ends with the
 -- failure it gives.
 --
 -- Generics:
 --   CASES          list of case prefixes
---   CORRUPT        none, entry, record or bus
+--   CORRUPT        none, entry, record, sends or bus
 --   STUCK_CYCLES   cycles without a slot before the case is given up
 --   SHADOW_BYTES   size of the shadow area
 --   MEM_*          memory latency, jitter, ready gaps and seed (see axi_mem)
@@ -475,7 +476,8 @@ begin
                     else
                         stop := to_integer(unsigned(records.all(j + 1)(25 downto 0)));
                     end if;
-                    if stop < start or stop > nannot then
+                    if stop < start or stop > nannot
+                       or to_integer(unsigned(records.all(j)(31 downto 26))) > MAX_SENDS then
                         failure(FAIL_RECORD, j);
                         exit;
                     end if;
@@ -668,6 +670,9 @@ begin
             elsif CORRUPT = "record" then
                 k := minimum(mid_entry + 1, nrecords - 1);
                 records.all(k)(25 downto 0) := std_logic_vector(to_unsigned(nannot + 1, 26));
+            elsif CORRUPT = "sends" then
+                records.all(mid_entry)(31 downto 26) :=
+                    std_logic_vector(to_unsigned(MAX_SENDS + 1, 6));
             elsif CORRUPT = "bus" then
                 assert mid_word >= 0
                     report "backend_tb: " & prefix.all & ": no word to cut at" severity failure;

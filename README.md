@@ -91,7 +91,8 @@ make PROJECT=flowsight sim TB=backend_tb SIM_TIME=all GENERICS="ANNOT_LINES=2 WO
 make PROJECT=flowsight sim TB=backend_tb SIM_TIME=all GENERICS="CORRUPT=bus"
 ```
 
-`CORRUPT` (`entry`, `record` or `bus`) alters each case after loading and checks the failure it gives.
+`CORRUPT` (`entry`, `record`, `sends` or `bus`) alters each case after loading and checks the failure
+it gives.
 
 The hand cases are copied from their build directory by `sim/data/backend_cases.sh <build directory>`
 (`--check` reports the files that differ); `GENERICS="CASES=<list>"` runs other cases.

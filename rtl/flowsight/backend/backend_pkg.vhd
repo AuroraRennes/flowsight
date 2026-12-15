@@ -28,6 +28,9 @@ package backend_pkg is
     constant SLOT_HEADER  : std_logic_vector(1 downto 0) := "01";
     constant SLOT_FAILURE : std_logic_vector(1 downto 0) := "10";
 
+    -- Most sends one block takes, the size of the send buffer
+    constant MAX_SENDS : natural := 32;
+
     -- Reply kinds, bits 65:64 of a reply (bits 63:0: the first tagged address)
     constant REPLY_CLEAN   : std_logic_vector(1 downto 0) := "00";
     constant REPLY_TAINTED : std_logic_vector(1 downto 0) := "01";
