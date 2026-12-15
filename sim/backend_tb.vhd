@@ -9,7 +9,10 @@ use work.backend_pkg.all;
 -- Back end testbench (VHDL-2008)
 --
 -- Runs the back end on the cases listed in CASES, with axi_mem as its memory.
--- For now it loads each case and checks its files against each other.
+-- Loads each case, checks its files against each other, then feeds the items
+-- and compares every slot execute takes with the stream built from the items,
+-- the records and the annotation words, until the last block or a failure,
+-- and the annotation misses with a model of the cache.
 --
 -- Files, <prefix>.<name>.hex:
 --   bconfig      number of records, annotation words, syscall words, sends,
@@ -28,8 +31,17 @@ use work.backend_pkg.all;
 -- The shadow area starts at the first 1 MB boundary after the annotation
 -- words and holds SHADOW_BYTES.
 --
+-- CORRUPT alters each case after loading: "entry" extends the middle item past
+-- the last entry, "record" moves the record after the middle block's (or its
+-- own, on the last entry) past the words,
+-- "bus" cuts the annotation area at the line boundary at or after the middle
+-- word (axi_mem answers SLVERR past it). The stream then ends with the
+-- failure it gives.
+--
 -- Generics:
 --   CASES          list of case prefixes
+--   CORRUPT        none, entry, record or bus
+--   STUCK_CYCLES   cycles without a slot before the case is given up
 --   SHADOW_BYTES   size of the shadow area
 --   MEM_*          memory latency, jitter, ready gaps and seed (see axi_mem)
 --   MAX_ENTRIES .. back end sizes (see backend)
@@ -37,6 +49,8 @@ use work.backend_pkg.all;
 entity backend_tb is
     generic (
         CASES          : string   := "backend_cases.txt";
+        CORRUPT        : string   := "none";
+        STUCK_CYCLES   : positive := 100_000;
         SHADOW_BYTES   : positive := 2 ** 28;
         MEM_LATENCY    : positive := 40;
         MEM_JITTER     : natural  := 0;
@@ -45,7 +59,8 @@ entity backend_tb is
         MAX_ENTRIES    : positive := 2 ** 17;
         ANNOT_LINES    : positive := 1024;
         XLAT_ENTRIES   : positive := 256;
-        TAG_LINES      : positive := 512
+        TAG_LINES      : positive := 512;
+        WORD_QUEUE     : positive := 512
     );
 end entity;
 
@@ -60,6 +75,7 @@ architecture Simulation of backend_tb is
     signal done    : boolean := false;
 
     signal annot_bytes  : mem_addr_t := (others => '0');
+    signal annot_words  : unsigned(25 downto 0) := (others => '0');
     signal shadow_base  : mem_addr_t := (others => '0');
     signal shadow_limit : mem_addr_t := (others => '0');
     signal entries      : unsigned(31 downto 0) := (others => '0');
@@ -134,6 +150,17 @@ architecture Simulation of backend_tb is
     signal ckpt_block : unsigned(63 downto 0);
     signal ckpt_x     : std_logic_vector(X_REGS - 1 downto 0);
     signal ckpt_v     : std_logic_vector(V_REGS * V_BYTES - 1 downto 0);
+    signal pop_valid  : std_logic;
+    signal pop_data   : std_logic_vector(SLOT_BITS - 1 downto 0);
+
+    -- The case's tables, indexed through .all (xsim 2024.2 crashes on a slice of an element
+    -- of an implicitly dereferenced array)
+    type word_array is array (natural range <>) of std_logic_vector(31 downto 0);
+    type word_ptr is access word_array;
+    type item_array is array (natural range <>) of std_logic_vector(127 downto 0);
+    type item_ptr is access item_array;
+    type slot_array is array (natural range <>) of std_logic_vector(SLOT_BITS - 1 downto 0);
+    type slot_ptr is access slot_array;
 
     -- The next case's prefix, or null at the end of the list
     procedure next_case(file f : text; prefix : out line) is
@@ -192,12 +219,14 @@ begin
             ANNOT_LINES  => ANNOT_LINES,
             XLAT_ENTRIES => XLAT_ENTRIES,
             TAG_LINES    => TAG_LINES,
+            WORD_QUEUE   => WORD_QUEUE,
             CHECKPOINTS  => true
         )
         port map (
             aclk             => aclk,
             aresetn          => aresetn,
             i_annot_base     => ANNOT_BASE,
+            i_annot_words    => annot_words,
             i_shadow_base    => shadow_base,
             i_shadow_limit   => shadow_limit,
             i_entries        => entries,
@@ -270,7 +299,9 @@ begin
             o_ckpt_valid     => ckpt_valid,
             o_ckpt_block     => ckpt_block,
             o_ckpt_x         => ckpt_x,
-            o_ckpt_v         => ckpt_v
+            o_ckpt_v         => ckpt_v,
+            o_pop_valid      => pop_valid,
+            o_pop_data       => pop_data
         );
 
     memory : entity work.axi_mem
@@ -281,7 +312,8 @@ begin
             SHADOW_LATENCY    => MEM_LATENCY,
             SHADOW_JITTER     => MEM_JITTER,
             SHADOW_READY_GAPS => MEM_READY_GAPS,
-            SEED              => MEM_SEED
+            SEED              => MEM_SEED,
+            FATAL             => CORRUPT /= "bus"
         )
         port map (
             aclk             => aclk,
@@ -341,6 +373,27 @@ begin
         variable nblocks, ncheckpoints, npages            : natural;
         variable nsyscalls : natural;
         variable base      : mem_addr_t;
+        -- The case's tables and the expected stream
+        variable records : word_ptr;
+        variable annot   : word_ptr;
+        variable items   : item_ptr;
+        variable nitems  : natural;
+        variable slots   : slot_ptr;
+        variable nslots  : natural;
+        variable xblocks, xwords : natural;      -- blocks and words the stream finishes
+        variable xcode   : std_logic_vector(3 downto 0);
+        variable xmisses : natural;              -- annotation lines read
+        variable xentry  : natural;
+        variable mid_entry, mid_word : integer;
+        variable max_word : integer;             -- the highest word offset in the stream
+        variable half    : natural;              -- half the words, from the pass before
+        variable stream_done : boolean;          -- the stream ended on a failure
+        type cache_t is array (0 to ANNOT_LINES - 1) of integer;
+        variable cache : cache_t;                -- the line each cache line holds, or -1
+        variable cut     : integer;              -- first annotation line answering SLVERR, or -1
+        -- The run
+        variable taken, popped, idle, cycles, mismatches : natural;
+        variable stop_kind : string(1 to 7);
 
         procedure fail(message : string) is
         begin
@@ -357,11 +410,134 @@ begin
             end if;
         end procedure;
 
+        procedure check_count(name : string; got : unsigned; expected : natural) is
+        begin
+            if got /= expected then
+                fail(name & " is " & integer'image(to_integer(got)) & ", not "
+                     & integer'image(expected));
+            end if;
+        end procedure;
+
         procedure read_count(file f : text; v : out natural) is
             variable w : std_logic_vector(31 downto 0);
         begin
             read_word(f, w);
             v := to_integer(unsigned(w));
+        end procedure;
+
+        procedure emit(slot : std_logic_vector(SLOT_BITS - 1 downto 0)) is
+        begin
+            if slots /= null then
+                slots.all(nslots) := slot;
+            end if;
+            nslots := nslots + 1;
+        end procedure;
+
+        procedure failure(code : std_logic_vector(3 downto 0); entry : natural) is
+        begin
+            emit(SLOT_FAILURE & std_logic_vector(to_unsigned(entry, 32)) & x"0000000" & code);
+            xcode       := code;
+            xentry      := entry;
+            stream_done := true;
+        end procedure;
+
+        -- The slots fetch should give, as backend_fetch walks: counts them, and writes them
+        -- when slots is allocated. Also gives the middle block's entry and the middle word's
+        -- offset, which CORRUPT picks.
+        procedure build_stream is
+            variable j, first, last_e, start, stop : natural;
+            variable nh, nw                        : natural;
+        begin
+            stream_done := false;
+            cache := (others => -1);
+            xmisses := 0;
+            max_word := -1;
+            nslots := 0;
+            xblocks := 0;
+            xwords := 0;
+            xcode := FAIL_NONE;
+            xentry := 0;
+            nh := 0;
+            nw := 0;
+            for i in 0 to nitems - 1 loop
+                first  := to_integer(unsigned(items.all(i)(127 downto 96)))
+                          + to_integer(unsigned(items.all(i)(0 downto 0)));
+                last_e := to_integer(unsigned(items.all(i)(95 downto 64)));
+                j := first;
+                while j <= last_e and not stream_done loop
+                    if j >= nrecords then
+                        failure(FAIL_UNKNOWN, j);
+                        exit;
+                    end if;
+                    start := to_integer(unsigned(records.all(j)(25 downto 0)));
+                    if j + 1 >= nrecords then
+                        stop := nannot;
+                    else
+                        stop := to_integer(unsigned(records.all(j + 1)(25 downto 0)));
+                    end if;
+                    if stop < start or stop > nannot then
+                        failure(FAIL_RECORD, j);
+                        exit;
+                    end if;
+                    emit(SLOT_HEADER & std_logic_vector(to_unsigned(j, 32))
+                         & records.all(j)(31 downto 26)
+                         & std_logic_vector(to_unsigned(stop - start, 26)));
+                    if nh = nblocks / 2 then
+                        mid_entry := j;
+                    end if;
+                    nh := nh + 1;
+                    for w in start to stop - 1 loop
+                        if cache(w / 16 mod ANNOT_LINES) /= w / 16 then
+                            if cut >= 0 and w / 16 >= cut then
+                                failure(FAIL_BUS, j);
+                                exit;
+                            end if;
+                            cache(w / 16 mod ANNOT_LINES) := w / 16;
+                            xmisses := xmisses + 1;
+                        end if;
+                        emit(SLOT_WORD & x"00000000" & annot.all(w));
+                        if nw = half then
+                            mid_word := w;
+                        end if;
+                        max_word := maximum(max_word, w);
+                        nw := nw + 1;
+                        xwords := xwords + 1;
+                    end loop;
+                    exit when stream_done;
+                    xblocks := xblocks + 1;
+                    j := j + 1;
+                end loop;
+                exit when stream_done;
+            end loop;
+        end procedure;
+
+        procedure build_slots is
+        begin
+            slots := null;
+            build_stream;
+            half := xwords / 2;
+            slots := new slot_array(0 to maximum(nslots, 1) - 1);
+            build_stream;
+        end procedure;
+
+        procedure read_words(name : string; count : natural; p : inout word_ptr) is
+            file f : text;
+        begin
+            p := new word_array(0 to maximum(count, 1) - 1);
+            file_open(f, prefix.all & "." & name & ".hex", read_mode);
+            for i in 0 to count - 1 loop
+                exit when endfile(f);
+                read_word(f, p.all(i));
+            end loop;
+            file_close(f);
+        end procedure;
+
+        procedure free_case is
+        begin
+            deallocate(records);
+            deallocate(annot);
+            deallocate(items);
+            deallocate(slots);
         end procedure;
     begin
         file_open(cases_file, CASES, read_mode);
@@ -382,43 +558,36 @@ begin
                 report "backend_tb: " & prefix.all & ": more entries than MAX_ENTRIES"
                 severity failure;
 
-            -- Configuration, records and memory, under reset
-            aresetn <= '0';
+            -- Configuration and memory, under reset
+            aresetn     <= '0';
+            item_tvalid <= '0';
+            reset_cmd   <= '0';
             axi_mem_store.clear;
             axi_mem_load(prefix.all & ".annot.hex", ANNOT_BASE, n);
             if n /= nannot then
                 fail("annot has " & integer'image(n) & " words, not " & integer'image(nannot));
             end if;
-            annot_bytes <= to_unsigned((4 * n + 63) / 64 * 64, 40);
+            annot_bytes  <= to_unsigned((4 * n + 63) / 64 * 64, 40);
+            annot_words  <= to_unsigned(nannot, 26);
             base := ANNOT_BASE + to_unsigned((4 * n + MB - 1) / MB * MB, 40);
             shadow_base  <= base;
             shadow_limit <= base + to_unsigned(SHADOW_BYTES, 40);
             entries      <= to_unsigned(nrecords, 32);
 
-            file_open(f, prefix.all & ".records.hex", read_mode);
-            n := 0;
-            record_we <= '1';
-            while not endfile(f) loop
-                read_word(f, w32);
-                record_addr <= to_unsigned(n, 32);
-                record_data <= w32;
-                wait until rising_edge(aclk);
-                n := n + 1;
-            end loop;
-            record_we <= '0';
-            file_close(f);
-            if n /= nrecords then
-                fail("records has " & integer'image(n) & " lines, not " & integer'image(nrecords));
-            end if;
+            read_words("records", nrecords, records);
+            read_words("annot", nannot, annot);
+            check_lines("records", nrecords);
 
             -- The items cover the blocks run
+            nitems := count_lines(prefix.all & ".bitems.hex");
+            items := new item_array(0 to maximum(nitems, 1) - 1);
             file_open(f, prefix.all & ".bitems.hex", read_mode);
             n := 0;
-            while not endfile(f) loop
-                read_word(f, w128);
-                k := to_integer(unsigned(w128(127 downto 96)))      -- first entry run
-                     + to_integer(unsigned(w128(31 downto 0)));
-                last := to_integer(unsigned(w128(95 downto 64)));
+            for i in 0 to nitems - 1 loop
+                read_word(f, items.all(i));
+                k := to_integer(unsigned(items.all(i)(127 downto 96)))      -- first entry run
+                     + to_integer(unsigned(items.all(i)(0 downto 0)));
+                last := to_integer(unsigned(items.all(i)(95 downto 64)));
                 if last >= nrecords then
                     fail("an item ends at entry " & integer'image(last) & ", past the records");
                 end if;
@@ -485,18 +654,153 @@ begin
             check_lines("regs", REG_LINES);
             check_lines("shadow", 65 * npages);
 
+            -- The expected stream, then the corruption and the stream it gives
+            cut := -1;
+            mid_entry := 0;
+            mid_word := -1;
+            build_slots;
+            if nslots /= nblocks + xwords or xblocks /= nblocks or xcode /= FAIL_NONE then
+                fail("the stream has " & integer'image(nslots) & " slots for "
+                     & integer'image(xblocks) & " blocks");
+            end if;
+            if CORRUPT = "entry" then
+                items.all(nitems / 2)(95 downto 64) := std_logic_vector(to_unsigned(nrecords, 32));
+            elsif CORRUPT = "record" then
+                k := minimum(mid_entry + 1, nrecords - 1);
+                records.all(k)(25 downto 0) := std_logic_vector(to_unsigned(nannot + 1, 26));
+            elsif CORRUPT = "bus" then
+                assert mid_word >= 0
+                    report "backend_tb: " & prefix.all & ": no word to cut at" severity failure;
+                cut := (mid_word + 15) / 16;
+                if cut > max_word / 16 then
+                    cut := mid_word / 16;
+                end if;
+                annot_bytes <= to_unsigned(64 * cut, 40);
+            else
+                assert CORRUPT = "none"
+                    report "backend_tb: unknown CORRUPT " & CORRUPT severity failure;
+            end if;
+            if CORRUPT /= "none" then
+                deallocate(slots);
+                build_slots;
+                if xcode = FAIL_NONE then
+                    fail("CORRUPT=" & CORRUPT & " gives no failure");
+                end if;
+            end if;
+
+            -- The records, still under reset
+            for i in 0 to nrecords - 1 loop
+                record_we   <= '1';
+                record_addr <= to_unsigned(i, 32);
+                record_data <= records.all(i);
+                wait until rising_edge(aclk);
+            end loop;
+            record_we <= '0';
+
             for i in 1 to 4 loop
                 wait until rising_edge(aclk);
             end loop;
             aresetn <= '1';
             wait until rising_edge(aclk);
 
+            -- The reset command
+            reset_cmd <= '1';
+            wait until rising_edge(aclk);
+            reset_cmd <= '0';
+            n := 0;
+            while cmd_done /= '1' and n < STUCK_CYCLES loop
+                wait until rising_edge(aclk);
+                n := n + 1;
+            end loop;
+            if cmd_done /= '1' then
+                fail("the reset command never ends");
+            end if;
+
+            -- The run: items fed, each slot taken compared, until the last block or a failure
+            taken := 0;
+            popped := 0;
+            idle := 0;
+            cycles := 0;
+            mismatches := 0;
+            stop_kind := "stuck  ";
+            loop
+                if taken < nitems then
+                    item_tvalid <= '1';
+                    item_tdata  <= items.all(taken);
+                else
+                    item_tvalid <= '0';
+                end if;
+                wait until rising_edge(aclk);
+                cycles := cycles + 1;
+                if item_tvalid = '1' and item_tready = '1' then
+                    taken := taken + 1;
+                end if;
+                if pop_valid = '1' then
+                    idle := 0;
+                    if popped >= nslots then
+                        fail("slot " & integer'image(popped) & " is past the stream: "
+                             & to_hstring(pop_data));
+                    elsif pop_data /= slots.all(popped) and mismatches < 5 then
+                        fail("slot " & integer'image(popped) & " is " & to_hstring(pop_data)
+                             & ", not " & to_hstring(slots.all(popped)));
+                        mismatches := mismatches + 1;
+                    end if;
+                    popped := popped + 1;
+                else
+                    idle := idle + 1;
+                end if;
+                if status_code /= FAIL_NONE then
+                    stop_kind := "failure";
+                    exit;
+                elsif blocks = nblocks and xcode = FAIL_NONE then
+                    stop_kind := "blocks ";
+                    exit;
+                elsif idle >= STUCK_CYCLES then
+                    fail("no slot for " & integer'image(STUCK_CYCLES) & " cycles");
+                    exit;
+                end if;
+            end loop;
+            item_tvalid <= '0';
+
+            -- Nothing more comes out
+            for i in 1 to 100 loop
+                wait until rising_edge(aclk);
+                if pop_valid = '1' then
+                    fail("slot " & integer'image(popped) & " after the stop: "
+                         & to_hstring(pop_data));
+                    popped := popped + 1;
+                end if;
+            end loop;
+
+            check_count("the slot count", to_unsigned(popped, 32), nslots);
+            check_count("o_blocks", blocks, xblocks);
+            check_count("o_words", words, xwords);
+            check_count("o_annot_misses", annot_misses, xmisses);
+            if status_code /= xcode then
+                fail("the status is " & to_hstring(status_code) & ", not " & to_hstring(xcode));
+            elsif xcode /= FAIL_NONE then
+                check_count("the status entry", status_entry, xentry);
+            end if;
+            if xcode = FAIL_NONE then
+                check_count("the items taken", to_unsigned(taken, 32), nitems);
+            end if;
+            if CORRUPT = "bus" then
+                if annot_rejects = 0 then
+                    fail("no annotation read rejected");
+                end if;
+            else
+                check_count("the annotation rejects", to_unsigned(annot_rejects, 32), 0);
+            end if;
+
             report "backend_tb: " & prefix.all & ": " & integer'image(nrecords) & " entries, "
                 & integer'image(nannot) & " annotation words, "
                 & integer'image(nblocks) & " blocks, "
                 & integer'image(nsends) & " sends, " & integer'image(nsyscalls) & " syscalls, "
                 & integer'image(ncheckpoints) & " checkpoints, " & integer'image(npages)
-                & " shadow pages";
+                & " shadow pages; stopped on " & stop_kind & " after "
+                & integer'image(cycles) & " cycles, " & integer'image(popped) & " slots, "
+                & integer'image(to_integer(annot_misses)) & " annotation misses";
+            free_case;
         end loop;
         file_close(cases_file);
 

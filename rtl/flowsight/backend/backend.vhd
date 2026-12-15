@@ -9,8 +9,13 @@ use work.backend_pkg.all;
 -- Runs each block's annotation words on the tags of the registers and of
 -- memory, from the drain's items, the sends and the syscall records.
 --
+-- Fetch (backend_fetch) pushes each block's header and words into the word
+-- queue; execute pops them. For now execute only counts the blocks and the
+-- words and latches the first failure.
+--
 -- Ports:
---   i_annot_base           address of the annotation words
+--   i_annot_base           address of the annotation words, 64-byte aligned
+--   i_annot_words          number of annotation words
 --   i_shadow_base          start of the shadow area (level 1 table first)
 --   i_shadow_limit         end of the shadow area
 --   i_entries              number of entries in the block table
@@ -28,12 +33,14 @@ use work.backend_pkg.all;
 --   o_blocks ...           counters
 --   i_reg_sel, o_reg_tags  debug read of the register tags (line 0: X, 1 + n: V(n))
 --   o_ckpt_*               register tags at each block start, with CHECKPOINTS
+--   o_pop_*                the word queue's slot execute takes, each cycle it takes one
 --
 -- Generics:
 --   MAX_ENTRIES            size of the record memory
 --   ANNOT_LINES            annotation cache size in 64-byte lines
 --   XLAT_ENTRIES           translation cache size in entries
 --   TAG_LINES              tag cache size in 64-byte lines
+--   WORD_QUEUE             word queue size in slots
 --   CHECKPOINTS            enable the o_ckpt_* debug stream
 
 entity backend is
@@ -42,6 +49,7 @@ entity backend is
         ANNOT_LINES  : positive := 1024;     -- 64 KB
         XLAT_ENTRIES : positive := 256;
         TAG_LINES    : positive := 512;      -- 32 KB
+        WORD_QUEUE   : positive := 512;
         CHECKPOINTS  : boolean  := false
     );
     port (
@@ -50,6 +58,7 @@ entity backend is
 
         -- Configuration, held while running
         i_annot_base   : in unsigned(39 downto 0);
+        i_annot_words  : in unsigned(25 downto 0);
         i_shadow_base  : in unsigned(39 downto 0);
         i_shadow_limit : in unsigned(39 downto 0);
         i_entries      : in unsigned(31 downto 0);
@@ -134,26 +143,135 @@ entity backend is
         o_ckpt_valid : out std_logic;
         o_ckpt_block : out unsigned(63 downto 0);
         o_ckpt_x     : out std_logic_vector(X_REGS - 1 downto 0);
-        o_ckpt_v     : out std_logic_vector(V_REGS * V_BYTES - 1 downto 0)
+        o_ckpt_v     : out std_logic_vector(V_REGS * V_BYTES - 1 downto 0);
+        o_pop_valid  : out std_logic;
+        o_pop_data   : out std_logic_vector(SLOT_BITS - 1 downto 0)
     );
 end entity;
 
 architecture rtl of backend is
+
+    signal reset_done  : std_logic;
+    signal flush_done  : std_logic;
+
+    -- Word queue
+    signal slot_push   : std_logic;
+    signal slot_data   : std_logic_vector(SLOT_BITS - 1 downto 0);
+    signal slot_full   : std_logic;
+    signal pop_valid   : std_logic;
+    signal pop_data    : std_logic_vector(SLOT_BITS - 1 downto 0);
+    signal pop         : std_logic;
+    signal pop_kind    : std_logic_vector(1 downto 0);
+
+    -- Execute
+    signal left        : unsigned(25 downto 0);         -- words left in the block
+    signal blocks      : unsigned(63 downto 0);
+    signal words       : unsigned(63 downto 0);
+    signal fail_code   : std_logic_vector(3 downto 0);
+    signal fail_entry  : unsigned(31 downto 0);
+
 begin
 
-    o_cmd_done <= '0';
+    -- Fetch and the word queue
+    fetch : entity work.backend_fetch
+        generic map (
+            MAX_ENTRIES => MAX_ENTRIES,
+            ANNOT_LINES => ANNOT_LINES
+        )
+        port map (
+            aclk            => aclk,
+            aresetn         => aresetn,
+            i_annot_base    => i_annot_base,
+            i_annot_words   => i_annot_words,
+            i_entries       => i_entries,
+            i_record_we     => i_record_we,
+            i_record_addr   => i_record_addr,
+            i_record_data   => i_record_data,
+            i_reset_cmd     => i_reset_cmd,
+            o_reset_done    => reset_done,
+            s_item_tdata    => s_item_tdata,
+            s_item_tvalid   => s_item_tvalid,
+            s_item_tready   => s_item_tready,
+            m_annot_araddr  => m_annot_araddr,
+            m_annot_arvalid => m_annot_arvalid,
+            m_annot_arready => m_annot_arready,
+            m_annot_rdata   => m_annot_rdata,
+            m_annot_rresp   => m_annot_rresp,
+            m_annot_rvalid  => m_annot_rvalid,
+            m_annot_rready  => m_annot_rready,
+            o_slot_push     => slot_push,
+            o_slot_data     => slot_data,
+            i_slot_full     => slot_full,
+            o_annot_misses  => o_annot_misses
+        );
 
-    s_item_tready  <= '0';
+    queue : entity work.backend_fifo
+        generic map (
+            WIDTH => SLOT_BITS,
+            DEPTH => WORD_QUEUE
+        )
+        port map (
+            aclk    => aclk,
+            aresetn => aresetn,
+            i_clear => '0',
+            i_push  => slot_push,
+            i_data  => slot_data,
+            o_full  => slot_full,
+            o_valid => pop_valid,
+            o_data  => pop_data,
+            i_pop   => pop
+        );
+
+    m_annot_arlen  <= (others => '0');
+    m_annot_arsize <= "110";
+
+    -- Execute, a placeholder: takes a slot each cycle
+    pop         <= pop_valid;
+    pop_kind    <= pop_data(65 downto 64);
+    o_pop_valid <= pop;
+    o_pop_data  <= pop_data;
+
+    execute : process(aclk)
+    begin
+        if rising_edge(aclk) then
+            if pop = '1' then
+                case pop_kind is
+                    when SLOT_HEADER =>
+                        left <= unsigned(pop_data(25 downto 0));
+                        if unsigned(pop_data(25 downto 0)) = 0 then
+                            blocks <= blocks + 1;
+                        end if;
+                    when SLOT_WORD =>
+                        left  <= left - 1;
+                        words <= words + 1;
+                        if left = 1 then
+                            blocks <= blocks + 1;
+                        end if;
+                    when others =>
+                        if fail_code = FAIL_NONE then
+                            fail_code  <= pop_data(3 downto 0);
+                            fail_entry <= unsigned(pop_data(63 downto 32));
+                        end if;
+                end case;
+            end if;
+            flush_done <= i_flush_cmd;
+            if aresetn = '0' then
+                left       <= (others => '0');
+                blocks     <= (others => '0');
+                words      <= (others => '0');
+                fail_code  <= FAIL_NONE;
+                fail_entry <= (others => '0');
+                flush_done <= '0';
+            end if;
+        end if;
+    end process;
+
+    o_cmd_done <= reset_done or flush_done;
+
     s_send_tready  <= '0';
     s_event_tready <= '0';
     m_reply_tdata  <= (others => '0');
     m_reply_tvalid <= '0';
-
-    m_annot_araddr  <= (others => '0');
-    m_annot_arlen   <= (others => '0');
-    m_annot_arsize  <= "110";
-    m_annot_arvalid <= '0';
-    m_annot_rready  <= '0';
 
     m_shadow_awaddr  <= (others => '0');
     m_shadow_awlen   <= (others => '0');
@@ -170,14 +288,13 @@ begin
     m_shadow_arvalid <= '0';
     m_shadow_rready  <= '0';
 
-    o_status_code  <= FAIL_NONE;
-    o_status_entry <= (others => '0');
+    o_status_code  <= fail_code;
+    o_status_entry <= fail_entry;
     o_status_word  <= (others => '0');
     o_status_addr  <= (others => '0');
-    o_blocks       <= (others => '0');
-    o_words        <= (others => '0');
+    o_blocks       <= blocks;
+    o_words        <= words;
     o_syscalls     <= (others => '0');
-    o_annot_misses <= (others => '0');
     o_xlat_misses  <= (others => '0');
     o_tag_misses   <= (others => '0');
     o_walks        <= (others => '0');

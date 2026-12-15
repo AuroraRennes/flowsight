@@ -77,13 +77,21 @@ make PROJECT=flowsight sim TB=axi_mem_tb SIM_TIME=all GENERICS="JITTER=13 READY_
 ### Back end
 
 `rtl/flowsight/backend/backend.vhd` runs each block's annotation words on the register and memory
-tags; only its ports exist so far. `backend_tb` runs it on the cases listed in
-`sim/data/backend_cases.txt`, with `axi_mem` as its memory, and for now checks that each case's files
-agree with each other:
+tags. So far, fetch (`backend_fetch.vhd`) walks the drain's items entry by entry, reads each entry's
+record and the block's words through the annotation cache, and pushes a header and the words into the
+word queue (`backend_fifo.vhd`); a placeholder execute takes one slot a cycle, counts the blocks and the
+words, and latches the first failure. `backend_tb` runs it on the cases listed in
+`sim/data/backend_cases.txt`, with `axi_mem` as its memory: it checks that each case's files agree with
+each other, then compares every slot execute takes with the stream it builds from the items, the
+records and the annotation words, and the annotation misses with a model of the cache:
 
 ```bash
 make PROJECT=flowsight sim TB=backend_tb SIM_TIME=all
+make PROJECT=flowsight sim TB=backend_tb SIM_TIME=all GENERICS="ANNOT_LINES=2 WORD_QUEUE=1"
+make PROJECT=flowsight sim TB=backend_tb SIM_TIME=all GENERICS="CORRUPT=bus"
 ```
+
+`CORRUPT` (`entry`, `record` or `bus`) alters each case after loading and checks the failure it gives.
 
 The hand cases are copied from their build directory by `sim/data/backend_cases.sh <build directory>`
 (`--check` reports the files that differ); `GENERICS="CASES=<list>"` runs other cases.
