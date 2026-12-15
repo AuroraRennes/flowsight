@@ -79,17 +79,23 @@ make PROJECT=flowsight sim TB=axi_mem_tb SIM_TIME=all GENERICS="JITTER=13 READY_
 `rtl/flowsight/backend/backend.vhd` runs each block's annotation words on the register and memory
 tags. So far, fetch (`backend_fetch.vhd`) walks the drain's items entry by entry, reads each entry's
 record and the block's words through the annotation cache, and pushes a header and the words into the
-word queue (`backend_fifo.vhd`); a placeholder execute takes one slot a cycle, counts the blocks and the
-words, and latches the first failure. `backend_tb` runs it on the cases listed in
+word queue (`backend_fifo.vhd`). The send unit (`backend_sends.vhd`) takes the program's first two
+sends as SP and FP, then each block's sends into a 32-send buffer when execute pops the block's header.
+A placeholder execute takes one slot a cycle, waits for each block's sends and reads them back, counts
+the blocks and the words, and latches the first failure. `backend_tb` runs it on the cases listed in
 `sim/data/backend_cases.txt`, with `axi_mem` as its memory: it checks that each case's files agree with
 each other, then compares every slot execute takes with the stream it builds from the items, the
-records and the annotation words, and the annotation misses with a model of the cache:
+records and the annotation words, every send execute reads with the values, SP and FP with the first
+two, and the annotation misses with a model of the cache:
 
 ```bash
 make PROJECT=flowsight sim TB=backend_tb SIM_TIME=all
 make PROJECT=flowsight sim TB=backend_tb SIM_TIME=all GENERICS="ANNOT_LINES=2 WORD_QUEUE=1"
-make PROJECT=flowsight sim TB=backend_tb SIM_TIME=all GENERICS="CORRUPT=bus"
+make PROJECT=flowsight sim TB=backend_tb SIM_TIME=all GENERICS="SEND_GAPS=true CORRUPT=bus"
 ```
+
+`SEND_GAPS` leaves random cycles without a send offered, and offers none until 200 cycles after the first
+slot is taken, so execute waits for SP and FP.
 
 `CORRUPT` (`entry`, `record`, `sends` or `bus`) alters each case after loading and checks the failure
 it gives.

@@ -1,6 +1,7 @@
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
+use ieee.math_real.all;
 use std.textio.all;
 
 use work.axi_mem_pkg.all;
@@ -10,9 +11,11 @@ use work.backend_pkg.all;
 --
 -- Runs the back end on the cases listed in CASES, with axi_mem as its memory.
 -- Loads each case, checks its files against each other, then feeds the items
--- and compares every slot execute takes with the stream built from the items,
--- the records and the annotation words, until the last block or a failure,
--- and the annotation misses with a model of the cache.
+-- and the sends and compares every slot execute takes with the stream built
+-- from the items, the records and the annotation words, until the last block or
+-- a failure, and the annotation misses with a model of the cache. Execute reads
+-- each block's sends back, the last first: each is compared with the values,
+-- and SP and FP with the first two.
 --
 -- Files, <prefix>.<name>.hex:
 --   bconfig      number of records, annotation words, syscall words, sends,
@@ -20,7 +23,7 @@ use work.backend_pkg.all;
 --   records      per-entry records (send count, word offset)
 --   annot        annotation words, loaded at ANNOT_BASE
 --   bitems       drain items for the blocks run
---   values       send values
+--   values       send values: SP, FP, then each block's sends
 --   syscalls     syscall records: a header, then each operation (op_words)
 --   replies      expected replies, one per syscall
 --   status       expected failure: code, entry, syscalls before it
@@ -42,6 +45,8 @@ use work.backend_pkg.all;
 -- Generics:
 --   CASES          list of case prefixes
 --   CORRUPT        none, entry, record, sends or bus
+--   SEND_GAPS      leave random cycles without a send offered (seeded by MEM_SEED),
+--                  and none until 200 cycles after the first slot is taken
 --   STUCK_CYCLES   cycles without a slot before the case is given up
 --   SHADOW_BYTES   size of the shadow area
 --   MEM_*          memory latency, jitter, ready gaps and seed (see axi_mem)
@@ -51,6 +56,7 @@ entity backend_tb is
     generic (
         CASES          : string   := "backend_cases.txt";
         CORRUPT        : string   := "none";
+        SEND_GAPS      : boolean  := false;
         STUCK_CYCLES   : positive := 100_000;
         SHADOW_BYTES   : positive := 2 ** 28;
         MEM_LATENCY    : positive := 40;
@@ -67,9 +73,10 @@ end entity;
 
 architecture Simulation of backend_tb is
 
-    constant CLK_PERIOD : time := 4 ns;
-    constant ANNOT_BASE : mem_addr_t := x"0040000000";
-    constant MB         : natural := 2 ** 20;
+    constant CLK_PERIOD  : time := 4 ns;
+    constant ANNOT_BASE  : mem_addr_t := x"0040000000";
+    constant MB          : natural := 2 ** 20;
+    constant START_DELAY : natural := 200;   -- with SEND_GAPS, cycles from the first slot to SP
 
     signal aclk    : std_logic := '0';
     signal aresetn : std_logic := '0';
@@ -145,14 +152,20 @@ architecture Simulation of backend_tb is
     signal blocks, words, syscalls, annot_misses, xlat_misses : unsigned(63 downto 0);
     signal tag_misses, walks, allocations, mem_wait           : unsigned(63 downto 0);
 
-    signal reg_sel    : natural range 0 to REG_LINES - 1 := 0;
-    signal reg_tags   : std_logic_vector(31 downto 0);
-    signal ckpt_valid : std_logic;
-    signal ckpt_block : unsigned(63 downto 0);
-    signal ckpt_x     : std_logic_vector(X_REGS - 1 downto 0);
-    signal ckpt_v     : std_logic_vector(V_REGS * V_BYTES - 1 downto 0);
-    signal pop_valid  : std_logic;
-    signal pop_data   : std_logic_vector(SLOT_BITS - 1 downto 0);
+    signal reg_sel     : natural range 0 to REG_LINES - 1 := 0;
+    signal reg_tags    : std_logic_vector(31 downto 0);
+    signal ckpt_valid  : std_logic;
+    signal ckpt_block  : unsigned(63 downto 0);
+    signal ckpt_x      : std_logic_vector(X_REGS - 1 downto 0);
+    signal ckpt_v      : std_logic_vector(V_REGS * V_BYTES - 1 downto 0);
+    signal pop_valid   : std_logic;
+    signal pop_data    : std_logic_vector(SLOT_BITS - 1 downto 0);
+    signal sp, fp      : std_logic_vector(63 downto 0);
+    signal sends       : unsigned(63 downto 0);
+    signal send_wait   : unsigned(63 downto 0);
+    signal sread_valid : std_logic;
+    signal sread_index : unsigned(4 downto 0);
+    signal sread_value : std_logic_vector(63 downto 0);
 
     -- The case's tables, indexed through .all (xsim 2024.2 crashes on a slice of an element
     -- of an implicitly dereferenced array)
@@ -162,6 +175,10 @@ architecture Simulation of backend_tb is
     type item_ptr is access item_array;
     type slot_array is array (natural range <>) of std_logic_vector(SLOT_BITS - 1 downto 0);
     type slot_ptr is access slot_array;
+    type value_array is array (natural range <>) of std_logic_vector(63 downto 0);
+    type value_ptr is access value_array;
+    type sread_array is array (natural range <>) of std_logic_vector(68 downto 0);  -- index, value
+    type sread_ptr is access sread_array;
 
     -- The next case's prefix, or null at the end of the list
     procedure next_case(file f : text; prefix : out line) is
@@ -286,6 +303,8 @@ begin
             o_status_entry   => status_entry,
             o_status_word    => status_word,
             o_status_addr    => status_addr,
+            o_sp             => sp,
+            o_fp             => fp,
             o_blocks         => blocks,
             o_words          => words,
             o_syscalls       => syscalls,
@@ -295,6 +314,8 @@ begin
             o_walks          => walks,
             o_allocations    => allocations,
             o_mem_wait       => mem_wait,
+            o_sends          => sends,
+            o_send_wait      => send_wait,
             i_reg_sel        => reg_sel,
             o_reg_tags       => reg_tags,
             o_ckpt_valid     => ckpt_valid,
@@ -302,7 +323,10 @@ begin
             o_ckpt_x         => ckpt_x,
             o_ckpt_v         => ckpt_v,
             o_pop_valid      => pop_valid,
-            o_pop_data       => pop_data
+            o_pop_data       => pop_data,
+            o_sread_valid    => sread_valid,
+            o_sread_index    => sread_index,
+            o_sread_value    => sread_value
         );
 
     memory : entity work.axi_mem
@@ -381,6 +405,10 @@ begin
         variable nitems  : natural;
         variable slots   : slot_ptr;
         variable nslots  : natural;
+        variable values  : value_ptr;
+        variable sreads  : sread_ptr;            -- the sends execute should read back
+        variable nsreads : natural;
+        variable xsends  : natural;              -- sends of the headers in the stream
         variable xblocks, xwords : natural;      -- blocks and words the stream finishes
         variable xcode   : std_logic_vector(3 downto 0);
         variable xmisses : natural;              -- annotation lines read
@@ -394,6 +422,11 @@ begin
         variable cut     : integer;              -- first annotation line answering SLVERR, or -1
         -- The run
         variable taken, popped, idle, cycles, mismatches : natural;
+        variable fed, nread, smismatches : natural;
+        variable send_cycle   : natural;      -- cycles sends were offered in
+        variable first_pop    : integer;      -- the one the first slot was taken in, or -1
+        variable seed1, seed2 : positive;
+        variable r            : real;
         variable stop_kind : string(1 to 7);
 
         procedure fail(message : string) is
@@ -434,6 +467,15 @@ begin
             nslots := nslots + 1;
         end procedure;
 
+        procedure emit_sread(i : natural) is
+        begin
+            if sreads /= null and 2 + xsends + i < nsends then
+                sreads.all(nsreads) := std_logic_vector(to_unsigned(i, 5))
+                                       & values.all(2 + xsends + i);
+            end if;
+            nsreads := nsreads + 1;
+        end procedure;
+
         procedure failure(code : std_logic_vector(3 downto 0); entry : natural) is
         begin
             emit(SLOT_FAILURE & std_logic_vector(to_unsigned(entry, 32)) & x"0000000" & code);
@@ -447,6 +489,7 @@ begin
         -- offset, which CORRUPT picks.
         procedure build_stream is
             variable j, first, last_e, start, stop : natural;
+            variable nsend                         : natural;
             variable nh, nw                        : natural;
         begin
             stream_done := false;
@@ -454,6 +497,8 @@ begin
             xmisses := 0;
             max_word := -1;
             nslots := 0;
+            nsreads := 0;
+            xsends := 0;
             xblocks := 0;
             xwords := 0;
             xcode := FAIL_NONE;
@@ -484,6 +529,11 @@ begin
                     emit(SLOT_HEADER & std_logic_vector(to_unsigned(j, 32))
                          & records.all(j)(31 downto 26)
                          & std_logic_vector(to_unsigned(stop - start, 26)));
+                    nsend := to_integer(unsigned(records.all(j)(31 downto 26)));
+                    for i in nsend - 1 downto 0 loop
+                        emit_sread(i);
+                    end loop;
+                    xsends := xsends + nsend;
                     if nh = nblocks / 2 then
                         mid_entry := j;
                     end if;
@@ -516,9 +566,11 @@ begin
         procedure build_slots is
         begin
             slots := null;
+            sreads := null;
             build_stream;
             half := xwords / 2;
             slots := new slot_array(0 to maximum(nslots, 1) - 1);
+            sreads := new sread_array(0 to maximum(nsreads, 1) - 1);
             build_stream;
         end procedure;
 
@@ -534,12 +586,41 @@ begin
             file_close(f);
         end procedure;
 
+        -- Offers the next send, before a clock edge. A send offered stays until taken; a gap
+        -- only comes before one. With SEND_GAPS, SP and FP come START_DELAY cycles after the
+        -- first slot is taken, once the block's words are in the queue, so execute waits for
+        -- them.
+        procedure offer_send is
+        begin
+            send_cycle := send_cycle + 1;
+            if popped > 0 and first_pop < 0 then
+                first_pop := send_cycle;
+            end if;
+            if send_tvalid = '0' or send_tready = '1' then
+                r := 0.0;
+                if SEND_GAPS then
+                    uniform(seed1, seed2, r);
+                    if first_pop < 0 or send_cycle < first_pop + START_DELAY then
+                        r := 1.0;
+                    end if;
+                end if;
+                if fed < nsends and r < 0.6 then
+                    send_tvalid <= '1';
+                    send_tdata  <= values.all(fed);
+                else
+                    send_tvalid <= '0';
+                end if;
+            end if;
+        end procedure;
+
         procedure free_case is
         begin
             deallocate(records);
             deallocate(annot);
             deallocate(items);
             deallocate(slots);
+            deallocate(values);
+            deallocate(sreads);
         end procedure;
     begin
         file_open(cases_file, CASES, read_mode);
@@ -563,6 +644,7 @@ begin
             -- Configuration and memory, under reset
             aresetn     <= '0';
             item_tvalid <= '0';
+            send_tvalid <= '0';
             reset_cmd   <= '0';
             axi_mem_store.clear;
             axi_mem_load(prefix.all & ".annot.hex", ANNOT_BASE, n);
@@ -579,6 +661,13 @@ begin
             read_words("records", nrecords, records);
             read_words("annot", nannot, annot);
             check_lines("records", nrecords);
+            values := new value_array(0 to maximum(nsends, 1) - 1);
+            file_open(f, prefix.all & ".values.hex", read_mode);
+            for i in 0 to nsends - 1 loop
+                exit when endfile(f);
+                read_word(f, values.all(i));
+            end loop;
+            file_close(f);
 
             -- The items cover the blocks run
             nitems := count_lines(prefix.all & ".bitems.hex");
@@ -665,6 +754,10 @@ begin
                 fail("the stream has " & integer'image(nslots) & " slots for "
                      & integer'image(xblocks) & " blocks");
             end if;
+            if 2 + xsends /= nsends then
+                fail("the blocks take " & integer'image(xsends) & " sends, not "
+                     & integer'image(nsends) & " - 2 (SP and FP)");
+            end if;
             if CORRUPT = "entry" then
                 items.all(nitems / 2)(95 downto 64) := std_logic_vector(to_unsigned(nrecords, 32));
             elsif CORRUPT = "record" then
@@ -687,6 +780,7 @@ begin
             end if;
             if CORRUPT /= "none" then
                 deallocate(slots);
+                deallocate(sreads);
                 build_slots;
                 if xcode = FAIL_NONE then
                     fail("CORRUPT=" & CORRUPT & " gives no failure");
@@ -721,12 +815,20 @@ begin
                 fail("the reset command never ends");
             end if;
 
-            -- The run: items fed, each slot taken compared, until the last block or a failure
+            -- The run: items and sends fed, each slot taken and each send read compared, until
+            -- the last block or a failure
             taken := 0;
             popped := 0;
             idle := 0;
             cycles := 0;
             mismatches := 0;
+            fed := 0;
+            send_cycle := 0;
+            first_pop := -1;
+            nread := 0;
+            smismatches := 0;
+            seed1 := MEM_SEED;
+            seed2 := 13;
             stop_kind := "stuck  ";
             loop
                 if taken < nitems then
@@ -735,13 +837,37 @@ begin
                 else
                     item_tvalid <= '0';
                 end if;
+                offer_send;
                 wait until rising_edge(aclk);
                 cycles := cycles + 1;
                 if item_tvalid = '1' and item_tready = '1' then
                     taken := taken + 1;
                 end if;
+                if send_tvalid = '1' and send_tready = '1' then
+                    fed := fed + 1;
+                end if;
+                if sread_valid = '1' then
+                    idle := 0;
+                    if nread >= nsreads then
+                        fail("send read " & integer'image(nread) & " is past the stream: S"
+                             & integer'image(to_integer(sread_index)));
+                    elsif std_logic_vector(sread_index) & sread_value /= sreads.all(nread)
+                        and smismatches < 5
+                    then
+                        fail("send read " & integer'image(nread) & " is S"
+                             & integer'image(to_integer(sread_index)) & " = "
+                             & to_hstring(sread_value) & ", not S"
+                             & integer'image(to_integer(unsigned(sreads.all(nread)(68 downto 64))))
+                             & " = " & to_hstring(sreads.all(nread)(63 downto 0)));
+                        smismatches := smismatches + 1;
+                    end if;
+                    nread := nread + 1;
+                end if;
                 if pop_valid = '1' then
                     idle := 0;
+                    if pop_data(65 downto 64) = SLOT_WORD and sends < 2 then
+                        fail("slot " & integer'image(popped) & ", a word, before SP and FP");
+                    end if;
                     if popped >= nslots then
                         fail("slot " & integer'image(popped) & " is past the stream: "
                              & to_hstring(pop_data));
@@ -767,20 +893,36 @@ begin
             end loop;
             item_tvalid <= '0';
 
-            -- Nothing more comes out
-            for i in 1 to 100 loop
+            -- Nothing more comes out, and no more sends are taken than the stream's
+            for i in 1 to START_DELAY + 100 loop
+                offer_send;
                 wait until rising_edge(aclk);
+                if send_tvalid = '1' and send_tready = '1' then
+                    fed := fed + 1;
+                end if;
                 if pop_valid = '1' then
                     fail("slot " & integer'image(popped) & " after the stop: "
                          & to_hstring(pop_data));
                     popped := popped + 1;
                 end if;
+                if sread_valid = '1' then
+                    fail("send read " & integer'image(nread) & " after the stop");
+                    nread := nread + 1;
+                end if;
             end loop;
+            send_tvalid <= '0';
 
             check_count("the slot count", to_unsigned(popped, 32), nslots);
             check_count("o_blocks", blocks, xblocks);
             check_count("o_words", words, xwords);
             check_count("o_annot_misses", annot_misses, xmisses);
+            check_count("the send read count", to_unsigned(nread, 32), nsreads);
+            check_count("o_sends", sends, fed);
+            check_count("the sends taken", to_unsigned(fed, 32), 2 + xsends);
+            if fed >= 2 and (sp /= values.all(0) or fp /= values.all(1)) then
+                fail("SP, FP are " & to_hstring(sp) & ", " & to_hstring(fp) & ", not "
+                     & to_hstring(values.all(0)) & ", " & to_hstring(values.all(1)));
+            end if;
             if status_code /= xcode then
                 fail("the status is " & to_hstring(status_code) & ", not " & to_hstring(xcode));
             elsif xcode /= FAIL_NONE then
@@ -804,7 +946,9 @@ begin
                 & integer'image(ncheckpoints) & " checkpoints, " & integer'image(npages)
                 & " shadow pages; stopped on " & stop_kind & " after "
                 & integer'image(cycles) & " cycles, " & integer'image(popped) & " slots, "
-                & integer'image(to_integer(annot_misses)) & " annotation misses";
+                & integer'image(to_integer(annot_misses)) & " annotation misses, "
+                & integer'image(fed) & " sends taken, " & integer'image(to_integer(send_wait))
+                & " cycles waiting for sends";
             free_case;
         end loop;
         file_close(cases_file);
