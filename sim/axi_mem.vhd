@@ -6,7 +6,8 @@ use std.textio.all;
 -- AXI memory model (VHDL-2008)
 --
 -- Stands in for the DDR4 behind the back end's two masters: a sparse memory of
--- 64-byte lines behind two AXI4 slave ports taking one aligned beat each.
+-- 64-byte lines behind two AXI4 slave ports taking one aligned beat each, reads
+-- one at a time, the shadow port's writes posted (up to SHADOW_WRITES at once).
 --
 -- Ports:
 --   s_annot_*            read port for the annotation cache
@@ -19,6 +20,8 @@ use std.textio.all;
 --   *_LATENCY            response delay in cycles
 --   *_JITTER             maximum random extra delay in cycles
 --   *_READY_GAPS         drop ready on random cycles
+--   SHADOW_WRITES        writes the shadow port takes before their responses, answered in
+--                        order, each line written when its response is given
 --   SEED                 random seed
 --   FATAL                stop the simulation on a rejected access (else answer SLVERR)
 
@@ -189,6 +192,7 @@ entity axi_mem_port is
     generic (
         NAME       : string;
         WRITABLE   : boolean;
+        MAX_WRITES : positive;          -- writes taken and not yet answered
         LATENCY    : positive;
         JITTER     : natural;
         READY_GAPS : boolean;
@@ -331,18 +335,39 @@ begin
         end loop;
     end process;
 
+    -- Writes: AW and W wait in their own queues, are paired in order, and each pair is
+    -- answered after its delay, in order (one ID); the line is written when B is given.
     writes : process
+        type addr_q is array (0 to MAX_WRITES - 1) of mem_addr_t;
+        type len_q  is array (0 to MAX_WRITES - 1) of std_logic_vector(7 downto 0);
+        type size_q is array (0 to MAX_WRITES - 1) of std_logic_vector(2 downto 0);
+        type line_q is array (0 to MAX_WRITES - 1) of mem_line_t;
+        type strb_q is array (0 to MAX_WRITES - 1) of std_logic_vector(63 downto 0);
+        type nat_q  is array (0 to MAX_WRITES - 1) of natural;
         variable s1     : positive := SEED;
         variable s2     : positive := 2 * STREAM;
         variable r      : real;
-        variable have_aw, have_w : boolean := false;
-        variable addr   : mem_addr_t;
-        variable len    : std_logic_vector(7 downto 0);
-        variable size   : std_logic_vector(2 downto 0);
-        variable data   : mem_line_t;
-        variable strb   : std_logic_vector(63 downto 0);
-        variable last   : std_logic;
-        variable delay  : natural;
+        variable cycle  : natural := 0;
+        -- AW queue, W queue, and pairs waiting for B (head index and count each)
+        variable aw_addr : addr_q;
+        variable aw_len  : len_q;
+        variable aw_size : size_q;
+        variable aw_head, aw_n : natural := 0;
+        variable w_data  : line_q;
+        variable w_strb  : strb_q;
+        variable w_last  : std_logic_vector(0 to MAX_WRITES - 1);
+        variable w_head, w_n : natural := 0;
+        variable b_addr  : addr_q;
+        variable b_len   : len_q;
+        variable b_size  : size_q;
+        variable b_data  : line_q;
+        variable b_strb  : strb_q;
+        variable b_last  : std_logic_vector(0 to MAX_WRITES - 1);
+        variable b_due   : nat_q;               -- the cycle its B may be given
+        variable b_head, b_n : natural := 0;
+        variable last_due : natural := 0;
+        variable shown  : boolean := false;     -- the head's B is on the bus
+        variable delay, t : natural;
         variable reason : line;
     begin
         s_awready <= '0';
@@ -351,63 +376,87 @@ begin
         s_bresp   <= OKAY;
         loop
             uniform(s1, s2, r);
-            if have_aw or (READY_GAPS and r < 0.3) then
+            if aw_n + b_n >= MAX_WRITES or (READY_GAPS and r < 0.3) then
                 s_awready <= '0';
             else
                 s_awready <= '1';
             end if;
             uniform(s1, s2, r);
-            if have_w or (READY_GAPS and r < 0.3) then
+            if w_n + b_n >= MAX_WRITES or (READY_GAPS and r < 0.3) then
                 s_wready <= '0';
             else
                 s_wready <= '1';
             end if;
-            wait until rising_edge(aclk);
-            if s_awvalid = '1' and s_awready = '1' then
-                addr := s_awaddr;
-                len  := s_awlen;
-                size := s_awsize;
-                have_aw := true;
-            end if;
-            if s_wvalid = '1' and s_wready = '1' then
-                data := s_wdata;
-                strb := s_wstrb;
-                last := s_wlast;
-                have_w := true;
-            end if;
-            if have_aw and have_w then
-                s_awready <= '0';
-                s_wready  <= '0';
-                delay := LATENCY;
-                if JITTER > 0 then
-                    uniform(s1, s2, r);
-                    delay := delay + integer(trunc(r * real(JITTER + 1)));
-                end if;
-                for i in 1 to delay - 1 loop
-                    wait until rising_edge(aclk);
-                end loop;
-                reason := new string'(refusal(addr, len, size, true));
-                if reason.all = "" and last /= '1' then
+
+            -- The head pair's response, once due: the line is written then
+            if b_n > 0 and not shown and b_due(b_head) <= cycle then
+                reason := new string'(refusal(b_addr(b_head), b_len(b_head), b_size(b_head),
+                                              true));
+                if reason.all = "" and b_last(b_head) /= '1' then
                     deallocate(reason);
                     reason := new string'("a single beat without WLAST");
                 end if;
                 if reason.all = "" then
-                    axi_mem_store.write(addr, data, strb);
+                    axi_mem_store.write(b_addr(b_head), b_data(b_head), b_strb(b_head));
                     s_bresp <= OKAY;
                 else
-                    refuse(reason.all, addr);
+                    refuse(reason.all, b_addr(b_head));
                     write_rejects <= write_rejects + 1;
                     s_bresp <= SLVERR;
                 end if;
                 deallocate(reason);
                 s_bvalid <= '1';
-                loop
-                    wait until rising_edge(aclk);
-                    exit when s_bready = '1';
-                end loop;
+                shown := true;
+            end if;
+
+            wait until rising_edge(aclk);
+            cycle := cycle + 1;
+
+            if s_bvalid = '1' and s_bready = '1' then
                 s_bvalid <= '0';
-                have_aw := false;
-                have_w  := false;
+                shown  := false;
+                b_head := (b_head + 1) mod MAX_WRITES;
+                b_n    := b_n - 1;
+            end if;
+            if s_awvalid = '1' and s_awready = '1' then
+                t := (aw_head + aw_n) mod MAX_WRITES;
+                aw_addr(t) := s_awaddr;
+                aw_len(t)  := s_awlen;
+                aw_size(t) := s_awsize;
+                aw_n := aw_n + 1;
+            end if;
+            if s_wvalid = '1' and s_wready = '1' then
+                t := (w_head + w_n) mod MAX_WRITES;
+                w_data(t) := s_wdata;
+                w_strb(t) := s_wstrb;
+                w_last(t) := s_wlast;
+                w_n := w_n + 1;
+            end if;
+
+            -- Pair the oldest AW with the oldest W; its B comes LATENCY (+ jitter) cycles
+            -- after the later of the two, and never before the previous one's
+            if aw_n > 0 and w_n > 0 then
+                t := (b_head + b_n) mod MAX_WRITES;
+                b_addr(t) := aw_addr(aw_head);
+                b_len(t)  := aw_len(aw_head);
+                b_size(t) := aw_size(aw_head);
+                b_data(t) := w_data(w_head);
+                b_strb(t) := w_strb(w_head);
+                b_last(t) := w_last(w_head);
+                delay := LATENCY;
+                if JITTER > 0 then
+                    uniform(s1, s2, r);
+                    delay := delay + integer(trunc(r * real(JITTER + 1)));
+                end if;
+                if cycle + delay - 1 > last_due then
+                    last_due := cycle + delay - 1;
+                end if;
+                b_due(t) := last_due;
+                b_n := b_n + 1;
+                aw_head := (aw_head + 1) mod MAX_WRITES;
+                aw_n    := aw_n - 1;
+                w_head  := (w_head + 1) mod MAX_WRITES;
+                w_n     := w_n - 1;
             end if;
         end loop;
     end process;
@@ -431,6 +480,7 @@ entity axi_mem is
         SHADOW_LATENCY    : positive := 40;
         SHADOW_JITTER     : natural  := 0;
         SHADOW_READY_GAPS : boolean  := false;
+        SHADOW_WRITES     : positive := 16;     -- posted writes before their responses
         SEED              : positive := 1;
         FATAL             : boolean  := true    -- false: count rejected accesses, answer SLVERR
     );
@@ -507,6 +557,7 @@ begin
         generic map (
             NAME       => "annotation port",
             WRITABLE   => false,
+            MAX_WRITES => 1,
             LATENCY    => ANNOT_LATENCY,
             JITTER     => ANNOT_JITTER,
             READY_GAPS => ANNOT_READY_GAPS,
@@ -548,6 +599,7 @@ begin
         generic map (
             NAME       => "shadow port",
             WRITABLE   => true,
+            MAX_WRITES => SHADOW_WRITES,
             LATENCY    => SHADOW_LATENCY,
             JITTER     => SHADOW_JITTER,
             READY_GAPS => SHADOW_READY_GAPS,

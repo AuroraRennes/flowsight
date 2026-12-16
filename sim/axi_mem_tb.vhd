@@ -20,7 +20,10 @@ use work.axi_mem_pkg.all;
 -- TRANSACTIONS random ones (random holds and gaps), then every rejected
 -- access, each answered SLVERR, counted once and leaving the memory as it
 -- was. Each response must come LATENCY to LATENCY + JITTER cycles after its
--- request. At the end the backdoor must hold the copies' lines and no other.
+-- request. Before the rejects, the shadow port takes bursts of posted writes:
+-- up to WRITES outstanding and no more, the responses in order, at least
+-- LATENCY cycles after their write, each line written by its response. At the
+-- end the backdoor must hold the copies' lines and no other.
 
 entity axi_mem_tb is
     generic (
@@ -28,6 +31,7 @@ entity axi_mem_tb is
         JITTER       : natural  := 0;
         READY_GAPS   : boolean  := false;
         SEED         : positive := 1;
+        WRITES       : positive := 16;      -- the shadow port's posted writes
         TRANSACTIONS : positive := 2000     -- random accesses per port
     );
 end entity;
@@ -45,6 +49,7 @@ architecture Simulation of axi_mem_tb is
     constant SLVERR       : std_logic_vector(1 downto 0) := "10";
     constant SIZE_64      : std_logic_vector(2 downto 0) := "110";
     constant ONE_BEAT     : std_logic_vector(7 downto 0) := x"00";
+    constant POSTED_MAX   : natural := 256;                           -- writes in one burst
 
     type addr_v is array (0 to 1) of mem_addr_t;
     type line_v is array (0 to 1) of mem_line_t;
@@ -109,6 +114,7 @@ begin
             SHADOW_LATENCY    => LATENCY,
             SHADOW_JITTER     => JITTER,
             SHADOW_READY_GAPS => READY_GAPS,
+            SHADOW_WRITES     => WRITES,
             SEED              => SEED,
             FATAL             => false
         )
@@ -410,6 +416,135 @@ begin
             variable w_first : boolean;
             variable gap, hold, op : natural;
             variable bits : mem_line_t;
+
+            type nat_a  is array (0 to POSTED_MAX - 1) of natural;
+            type line_a is array (0 to POSTED_MAX - 1) of mem_line_t;
+            type strb_a is array (0 to POSTED_MAX - 1) of std_logic_vector(63 downto 0);
+
+            -- count writes issued back to back without waiting for their responses; fill:
+            -- BREADY low until WRITES are outstanding (which must be reached, and not passed),
+            -- else BREADY random
+            procedure posted_burst(count : positive; fill : boolean) is
+                variable index : nat_a;         -- the line each write aims at
+                variable wd    : line_a;        -- its data and strobes
+                variable ws    : strb_a;
+                variable want  : line_a;        -- that line once the write is done
+                variable taken : nat_a;         -- the cycle the write was taken
+                variable issued, answered, cycle, outstanding, most, b_at : natural := 0;
+                variable aw_wait, w_wait : boolean := false;
+                variable full : boolean := false;
+            begin
+                for i in 0 to count - 1 loop
+                    rand(LINES - 1, index(i));
+                    rand_line(data);
+                    rand(2, op);
+                    if op = 0 then
+                        strb := (others => '1');
+                    else
+                        rand_line(bits);
+                        strb := bits(63 downto 0);
+                    end if;
+                    for b in 0 to 63 loop
+                        if strb(b) = '1' then
+                            ref(index(i))(8 * b + 7 downto 8 * b) := data(8 * b + 7 downto 8 * b);
+                        end if;
+                    end loop;
+                    written(index(i)) := true;
+                    wd(i)    := data;
+                    ws(i)    := strb;
+                    want(i) := ref(index(i));
+                end loop;
+                loop
+                    if not aw_wait and not w_wait and issued < count then
+                        awaddr(p)  <= line_addr(index(issued));
+                        awlen(p)   <= ONE_BEAT;
+                        awsize(p)  <= SIZE_64;
+                        wdata(p)   <= wd(issued);
+                        wstrb(p)   <= ws(issued);
+                        wlast(p)   <= '1';
+                        awvalid(p) <= '1';
+                        wvalid(p)  <= '1';
+                        aw_wait := true;
+                        w_wait  := true;
+                    end if;
+                    if fill then
+                        if outstanding = WRITES then
+                            full := true;
+                        end if;
+                        if full then
+                            bready(p) <= '1';
+                        else
+                            bready(p) <= '0';
+                        end if;
+                    else
+                        rand(2, op);
+                        if op = 1 then
+                            bready(p) <= '1';
+                        else
+                            bready(p) <= '0';
+                        end if;
+                    end if;
+                    -- Half a cycle on, the memory has settled: the response shown is the oldest
+                    -- write's, whose line must already hold it (and no later write)
+                    wait until falling_edge(aclk);
+                    if bvalid(p) = '1' and answered < issued
+                       and axi_mem_store.read(line_addr(index(answered))) /= want(answered) then
+                        fail("posted write " & integer'image(answered) & ": line "
+                             & integer'image(index(answered)) & " not as written when answered");
+                    end if;
+                    wait until rising_edge(aclk);
+                    cycle := cycle + 1;
+                    if bvalid(p) = '1' and bready(p) = '1' then
+                        if answered >= issued then
+                            fail("posted: a response with no write outstanding");
+                        else
+                            if bresp(p) /= OKAY then
+                                fail("posted write " & integer'image(answered) & ": response "
+                                     & to_string(bresp(p)));
+                            end if;
+                            if cycle - taken(answered) < LATENCY then
+                                fail("posted write " & integer'image(answered) & ": answered "
+                                     & integer'image(cycle - taken(answered))
+                                     & " cycles after it was taken, under LATENCY");
+                            end if;
+                            answered := answered + 1;
+                            outstanding := outstanding - 1;
+                        end if;
+                    end if;
+                    if awvalid(p) = '1' and awready(p) = '1' then
+                        awvalid(p) <= '0';
+                        aw_wait := false;
+                    end if;
+                    if wvalid(p) = '1' and wready(p) = '1' then
+                        wvalid(p) <= '0';
+                        w_wait := false;
+                    end if;
+                    if awvalid(p) = '1' or wvalid(p) = '1' then
+                        if not aw_wait and not w_wait then
+                            taken(issued) := cycle;
+                            issued := issued + 1;
+                            outstanding := outstanding + 1;
+                            if outstanding > most then
+                                most := outstanding;
+                            end if;
+                        end if;
+                    end if;
+                    exit when answered = count;
+                    if cycle > count * (LATENCY + JITTER + 10) + 1000 then
+                        fail("posted: stuck, " & integer'image(answered) & " of "
+                             & integer'image(count) & " answered");
+                        exit;
+                    end if;
+                end loop;
+                bready(p) <= '0';
+                if most > WRITES then
+                    fail("posted: " & integer'image(most) & " writes outstanding, over WRITES");
+                elsif fill and most /= WRITES then
+                    fail("posted: " & integer'image(most) & " writes outstanding at most, not "
+                         & integer'image(WRITES));
+                end if;
+                wait until rising_edge(aclk);
+            end procedure;
         begin
             -- The annotation image: written to a file, loaded through the backdoor
             if p = 0 then
@@ -498,6 +633,20 @@ begin
                     wait until rising_edge(aclk);
                 end loop;
             end loop;
+
+            -- Posted writes on the shadow port, the area's reads checked again after them
+            if p = 1 then
+                assert 2 * WRITES + 3 <= POSTED_MAX report "WRITES over 126" severity failure;
+                posted_burst(2 * WRITES + 3, true);
+                for i in 1 to 4 loop
+                    posted_burst(50, false);
+                end loop;
+                for i in 0 to LINES - 2 loop
+                    if written(i) then
+                        check_read(i, -1);
+                    end if;
+                end loop;
+            end if;
 
             -- Rejected accesses
             check_reject("a burst", false, BASE, x"01", SIZE_64);
