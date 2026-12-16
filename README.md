@@ -37,7 +37,7 @@ make PROJECT=flowsight impl      # implementation, produces .xsa/.bit/.bin
 | `constraints/flowsight/` | PL DDR4 SODIMM, PMOD UART of the MicroBlaze, asynchronous clock groups |
 | `ext/decode-sight/` | decoder submodule; `rtl.ext` lists the directories used (`rtl/coresight-trace-decoder`, `rtl/stats`) |
 | `rtl/flowsight/drain/` | the drains (`drain_seq.vhd`, `drain_pipe.vhd`, `drain_pkg.vhd`), not in the block design yet |
-| `sim/` | testbenches; `sim/data/` their inputs |
+| `sim/` | testbenches: `sim/insight/` those checked against InSight's files in `sim/data/`, `sim/models/` the AXI memory model and its own testbench |
 | `scripts/` | vivgit submodule |
 
 The MicroBlaze applications will go in `microblaze/`.
@@ -64,7 +64,7 @@ InSight's environment. A traced program gives a case with
 
 ### AXI memory model
 
-`sim/axi_mem.vhd` stands in for the PL DDR4 in the back end's testbench: a sparse memory of 64-byte
+`sim/models/axi_mem.vhd` stands in for the PL DDR4 in the back end's testbench: a sparse memory of 64-byte
 lines behind two AXI4 slave ports, the annotation port (read only) and the shadow port, each
 answering one aligned 64-byte beat inside its area after `LATENCY` cycles (plus up to `JITTER`),
 with optional ready gaps; any other access stops the simulation. Reads are taken one at a time;
