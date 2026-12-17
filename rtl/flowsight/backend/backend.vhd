@@ -1,6 +1,5 @@
 library ieee;
 use ieee.std_logic_1164.all;
-use ieee.numeric_std.all;
 
 use work.backend_pkg.all;
 
@@ -10,10 +9,9 @@ use work.backend_pkg.all;
 -- memory, from the drain's items, the sends and the syscall records.
 --
 -- Fetch (backend_fetch) pushes each block's header and words into the word
--- queue; execute pops them. The send unit (backend_sends) takes SP and FP, then
--- each block's sends when execute pops its header. For now execute only waits
--- for the sends and reads them back, counts the blocks and the words, and
--- latches the first failure.
+-- queue (backend_fifo); execute (backend_execute) pops them. The send unit
+-- (backend_sends) takes SP and FP, then each block's sends when execute pops its
+-- header. The shadow unit (backend_shadow) holds the tags of memory for execute.
 --
 -- Ports:
 --   i_annot_base           address of the annotation words, 64-byte aligned
@@ -61,14 +59,14 @@ entity backend is
         aresetn : in std_logic;
 
         -- Configuration, held while running
-        i_annot_base   : in unsigned(39 downto 0);
-        i_annot_words  : in unsigned(25 downto 0);
-        i_shadow_base  : in unsigned(39 downto 0);
-        i_shadow_limit : in unsigned(39 downto 0);
-        i_entries      : in unsigned(31 downto 0);
+        i_annot_base   : in std_logic_vector(39 downto 0);
+        i_annot_words  : in std_logic_vector(25 downto 0);
+        i_shadow_base  : in std_logic_vector(39 downto 0);
+        i_shadow_limit : in std_logic_vector(39 downto 0);
+        i_entries      : in std_logic_vector(31 downto 0);
 
         i_record_we   : in std_logic;
-        i_record_addr : in unsigned(31 downto 0);
+        i_record_addr : in std_logic_vector(31 downto 0);
         i_record_data : in std_logic_vector(31 downto 0);  -- send count (31:26), word offset (25:0)
 
         i_reset_cmd : in  std_logic;
@@ -90,7 +88,7 @@ entity backend is
         m_reply_tready : in  std_logic;
 
         -- Annotation cache master
-        m_annot_araddr  : out unsigned(39 downto 0);
+        m_annot_araddr  : out std_logic_vector(39 downto 0);
         m_annot_arlen   : out std_logic_vector(7 downto 0);
         m_annot_arsize  : out std_logic_vector(2 downto 0);
         m_annot_arvalid : out std_logic;
@@ -102,7 +100,7 @@ entity backend is
         m_annot_rready  : out std_logic;
 
         -- Tag cache and walker master
-        m_shadow_awaddr  : out unsigned(39 downto 0);
+        m_shadow_awaddr  : out std_logic_vector(39 downto 0);
         m_shadow_awlen   : out std_logic_vector(7 downto 0);
         m_shadow_awsize  : out std_logic_vector(2 downto 0);
         m_shadow_awvalid : out std_logic;
@@ -115,7 +113,7 @@ entity backend is
         m_shadow_bresp   : in  std_logic_vector(1 downto 0);
         m_shadow_bvalid  : in  std_logic;
         m_shadow_bready  : out std_logic;
-        m_shadow_araddr  : out unsigned(39 downto 0);
+        m_shadow_araddr  : out std_logic_vector(39 downto 0);
         m_shadow_arlen   : out std_logic_vector(7 downto 0);
         m_shadow_arsize  : out std_logic_vector(2 downto 0);
         m_shadow_arvalid : out std_logic;
@@ -128,72 +126,69 @@ entity backend is
 
         -- Status and counters
         o_status_code  : out std_logic_vector(3 downto 0);
-        o_status_entry : out unsigned(31 downto 0);
-        o_status_word  : out unsigned(31 downto 0);
-        o_status_addr  : out unsigned(63 downto 0);
+        o_status_entry : out std_logic_vector(31 downto 0);
+        o_status_word  : out std_logic_vector(31 downto 0);
+        o_status_addr  : out std_logic_vector(63 downto 0);
         o_sp           : out std_logic_vector(63 downto 0);
         o_fp           : out std_logic_vector(63 downto 0);
-        o_blocks       : out unsigned(63 downto 0);  -- blocks finished
-        o_words        : out unsigned(63 downto 0);
-        o_syscalls     : out unsigned(63 downto 0);
-        o_annot_misses : out unsigned(63 downto 0);
-        o_xlat_misses  : out unsigned(63 downto 0);
-        o_tag_misses   : out unsigned(63 downto 0);
-        o_walks        : out unsigned(63 downto 0);
-        o_allocations  : out unsigned(63 downto 0);
-        o_mem_wait     : out unsigned(63 downto 0);  -- cycles waiting for memory
-        o_sends        : out unsigned(63 downto 0);  -- SP and FP included
-        o_send_wait    : out unsigned(63 downto 0);  -- cycles waiting for a block's sends
+        o_blocks       : out std_logic_vector(63 downto 0);  -- blocks finished
+        o_words        : out std_logic_vector(63 downto 0);
+        o_syscalls     : out std_logic_vector(63 downto 0);
+        o_annot_misses : out std_logic_vector(63 downto 0);
+        o_xlat_misses  : out std_logic_vector(63 downto 0);
+        o_tag_misses   : out std_logic_vector(63 downto 0);
+        o_walks        : out std_logic_vector(63 downto 0);
+        o_allocations  : out std_logic_vector(63 downto 0);
+        o_mem_wait     : out std_logic_vector(63 downto 0);  -- cycles waiting for memory
+        o_sends        : out std_logic_vector(63 downto 0);  -- SP and FP included
+        o_send_wait    : out std_logic_vector(63 downto 0);  -- cycles waiting for a block's sends
 
         -- Debug
-        i_reg_sel     : in  natural range 0 to REG_LINES - 1;
+        i_reg_sel     : in  std_logic_vector(5 downto 0);
         o_reg_tags    : out std_logic_vector(31 downto 0);
         o_ckpt_valid  : out std_logic;
-        o_ckpt_block  : out unsigned(63 downto 0);
+        o_ckpt_block  : out std_logic_vector(63 downto 0);
         o_ckpt_x      : out std_logic_vector(X_REGS - 1 downto 0);
         o_ckpt_v      : out std_logic_vector(V_REGS * V_BYTES - 1 downto 0);
         o_pop_valid   : out std_logic;
         o_pop_data    : out std_logic_vector(SLOT_BITS - 1 downto 0);
         o_sread_valid : out std_logic;
-        o_sread_index : out unsigned(4 downto 0);
+        o_sread_index : out std_logic_vector(4 downto 0);
         o_sread_value : out std_logic_vector(63 downto 0)
     );
 end entity;
 
 architecture rtl of backend is
 
-    signal reset_done  : std_logic;
-    signal flush_done  : std_logic;
+    signal fetch_reset_done  : std_logic;
+    signal shadow_reset_done : std_logic;
+    signal shadow_flush_done : std_logic;
 
     -- Word queue
-    signal slot_push   : std_logic;
-    signal slot_data   : std_logic_vector(SLOT_BITS - 1 downto 0);
-    signal slot_full   : std_logic;
-    signal pop_valid   : std_logic;
-    signal pop_data    : std_logic_vector(SLOT_BITS - 1 downto 0);
-    signal pop         : std_logic;
-    signal pop_kind    : std_logic_vector(1 downto 0);
+    signal slot_push  : std_logic;
+    signal slot_data  : std_logic_vector(SLOT_BITS - 1 downto 0);
+    signal slot_full  : std_logic;
+    signal slot_valid : std_logic;
+    signal slot_head  : std_logic_vector(SLOT_BITS - 1 downto 0);
+    signal slot_pop   : std_logic;
 
     -- Sends
-    signal fill        : std_logic;
-    signal filled      : std_logic;
-    signal send_value  : std_logic_vector(63 downto 0);
+    signal fill       : std_logic;
+    signal fill_n     : std_logic_vector(5 downto 0);
+    signal filled     : std_logic;
+    signal send_sel   : std_logic_vector(4 downto 0);
+    signal send_value : std_logic_vector(63 downto 0);
 
-    -- Execute: pops slots (E_SLOT), after a header waits for its sends (E_FILL) and reads
-    -- them back, the last first (E_READ)
-    type exec_t is (E_SLOT, E_FILL, E_READ);
-    signal estate      : exec_t;
-    signal nsends      : unsigned(5 downto 0);          -- the block's sends
-    signal sread       : unsigned(4 downto 0);          -- the send read
-    signal left        : unsigned(25 downto 0);         -- words left in the block
-    signal blocks      : unsigned(63 downto 0);
-    signal words       : unsigned(63 downto 0);
-    signal fail_code   : std_logic_vector(3 downto 0);
-    signal fail_entry  : unsigned(31 downto 0);
+    -- Shadow unit
+    signal req_valid   : std_logic;
+    signal req_write   : std_logic;
+    signal req_line    : std_logic_vector(38 downto 0);
+    signal req_mask    : std_logic_vector(511 downto 0);
+    signal req_data    : std_logic_vector(511 downto 0);
+    signal shadow_fail : std_logic_vector(3 downto 0);
 
 begin
 
-    -- Fetch and the word queue
     fetch : entity work.backend_fetch
         generic map (
             MAX_ENTRIES => MAX_ENTRIES,
@@ -202,18 +197,20 @@ begin
         port map (
             aclk            => aclk,
             aresetn         => aresetn,
-            i_annot_base    => std_logic_vector(i_annot_base),
-            i_annot_words   => std_logic_vector(i_annot_words),
-            i_entries       => std_logic_vector(i_entries),
+            i_annot_base    => i_annot_base,
+            i_annot_words   => i_annot_words,
+            i_entries       => i_entries,
             i_record_we     => i_record_we,
-            i_record_addr   => std_logic_vector(i_record_addr),
+            i_record_addr   => i_record_addr,
             i_record_data   => i_record_data,
             i_reset_cmd     => i_reset_cmd,
-            o_reset_done    => reset_done,
+            o_reset_done    => fetch_reset_done,
             s_item_tdata    => s_item_tdata,
             s_item_tvalid   => s_item_tvalid,
             s_item_tready   => s_item_tready,
-            unsigned(m_annot_araddr) => m_annot_araddr,
+            m_annot_araddr  => m_annot_araddr,
+            m_annot_arlen   => m_annot_arlen,
+            m_annot_arsize  => m_annot_arsize,
             m_annot_arvalid => m_annot_arvalid,
             m_annot_arready => m_annot_arready,
             m_annot_rdata   => m_annot_rdata,
@@ -223,7 +220,7 @@ begin
             o_slot_push     => slot_push,
             o_slot_data     => slot_data,
             i_slot_full     => slot_full,
-            unsigned(o_annot_misses) => o_annot_misses
+            o_annot_misses  => o_annot_misses
         );
 
     queue : entity work.backend_fifo
@@ -238,13 +235,10 @@ begin
             i_push  => slot_push,
             i_data  => slot_data,
             o_full  => slot_full,
-            o_valid => pop_valid,
-            o_data  => pop_data,
-            i_pop   => pop
+            o_valid => slot_valid,
+            o_data  => slot_head,
+            i_pop   => slot_pop
         );
-
-    m_annot_arlen  <= (others => '0');
-    m_annot_arsize <= "110";
 
     sends : entity work.backend_sends
         port map (
@@ -255,130 +249,113 @@ begin
             s_send_tready => s_send_tready,
             i_reset_cmd   => i_reset_cmd,
             i_fill        => fill,
-            i_fill_n      => pop_data(31 downto 26),
+            i_fill_n      => fill_n,
             o_filled      => filled,
-            i_send_sel    => std_logic_vector(sread),
+            i_send_sel    => send_sel,
             o_send_value  => send_value,
             o_sp          => o_sp,
             o_fp          => o_fp,
-            unsigned(o_sends) => o_sends,
-            unsigned(o_send_wait) => o_send_wait
+            o_sends       => o_sends,
+            o_send_wait   => o_send_wait
         );
 
-    -- Execute, a placeholder: takes a slot each cycle, and after a header its sends
-    pop           <= pop_valid when estate = E_SLOT else '0';
-    pop_kind      <= pop_data(65 downto 64);
-    fill          <= '1' when pop = '1' and pop_kind = SLOT_HEADER else '0';
-    o_pop_valid   <= pop;
-    o_pop_data    <= pop_data;
-    o_sread_valid <= '1' when estate = E_READ else '0';
-    o_sread_index <= sread;
-    o_sread_value <= send_value;
+    shadow : entity work.backend_shadow
+        generic map (
+            TAG_LINES    => TAG_LINES,
+            XLAT_ENTRIES => XLAT_ENTRIES
+        )
+        port map (
+            aclk             => aclk,
+            aresetn          => aresetn,
+            i_shadow_base    => i_shadow_base,
+            i_shadow_limit   => i_shadow_limit,
+            i_reset_cmd      => i_reset_cmd,
+            o_reset_done     => shadow_reset_done,
+            i_flush_cmd      => i_flush_cmd,
+            o_flush_done     => shadow_flush_done,
+            i_req_valid      => req_valid,
+            o_req_ready      => open,
+            i_req_write      => req_write,
+            i_req_line       => req_line,
+            i_req_mask       => req_mask,
+            i_req_data       => req_data,
+            o_resp_valid     => open,
+            o_resp_any       => open,
+            o_resp_first     => open,
+            o_fail           => shadow_fail,
+            m_shadow_awaddr  => m_shadow_awaddr,
+            m_shadow_awlen   => m_shadow_awlen,
+            m_shadow_awsize  => m_shadow_awsize,
+            m_shadow_awvalid => m_shadow_awvalid,
+            m_shadow_awready => m_shadow_awready,
+            m_shadow_wdata   => m_shadow_wdata,
+            m_shadow_wstrb   => m_shadow_wstrb,
+            m_shadow_wlast   => m_shadow_wlast,
+            m_shadow_wvalid  => m_shadow_wvalid,
+            m_shadow_wready  => m_shadow_wready,
+            m_shadow_bresp   => m_shadow_bresp,
+            m_shadow_bvalid  => m_shadow_bvalid,
+            m_shadow_bready  => m_shadow_bready,
+            m_shadow_araddr  => m_shadow_araddr,
+            m_shadow_arlen   => m_shadow_arlen,
+            m_shadow_arsize  => m_shadow_arsize,
+            m_shadow_arvalid => m_shadow_arvalid,
+            m_shadow_arready => m_shadow_arready,
+            m_shadow_rdata   => m_shadow_rdata,
+            m_shadow_rresp   => m_shadow_rresp,
+            m_shadow_rvalid  => m_shadow_rvalid,
+            m_shadow_rready  => m_shadow_rready,
+            o_xlat_misses    => o_xlat_misses,
+            o_tag_misses     => o_tag_misses,
+            o_walks          => o_walks,
+            o_allocations    => o_allocations,
+            o_mem_wait       => o_mem_wait
+        );
 
-    execute : process(aclk)
-        -- The header's sends are read: the block ends here if it has no words
-        procedure end_sends is
-        begin
-            estate <= E_SLOT;
-            if left = 0 then
-                blocks <= blocks + 1;
-            end if;
-        end procedure;
-    begin
-        if rising_edge(aclk) then
-            case estate is
-                when E_SLOT =>
-                    if pop = '1' then
-                        case pop_kind is
-                            when SLOT_HEADER =>
-                                left   <= unsigned(pop_data(25 downto 0));
-                                nsends <= unsigned(pop_data(31 downto 26));
-                                estate <= E_FILL;
-                            when SLOT_WORD =>
-                                left  <= left - 1;
-                                words <= words + 1;
-                                if left = 1 then
-                                    blocks <= blocks + 1;
-                                end if;
-                            when others =>
-                                if fail_code = FAIL_NONE then
-                                    fail_code  <= pop_data(3 downto 0);
-                                    fail_entry <= unsigned(pop_data(63 downto 32));
-                                end if;
-                        end case;
-                    end if;
-
-                when E_FILL =>
-                    if filled = '1' then
-                        if nsends = 0 then
-                            end_sends;
-                        else
-                            sread  <= resize(nsends - 1, 5);
-                            estate <= E_READ;
-                        end if;
-                    end if;
-
-                when E_READ =>
-                    if sread = 0 then
-                        end_sends;
-                    else
-                        sread <= sread - 1;
-                    end if;
-            end case;
-            flush_done <= i_flush_cmd;
-            if aresetn = '0' or i_reset_cmd = '1' then
-                estate <= E_SLOT;
-            end if;
-            if aresetn = '0' then
-                sread      <= (others => '0');
-                left       <= (others => '0');
-                blocks     <= (others => '0');
-                words      <= (others => '0');
-                fail_code  <= FAIL_NONE;
-                fail_entry <= (others => '0');
-                flush_done <= '0';
-            end if;
-        end if;
-    end process;
-
-    o_cmd_done <= reset_done or flush_done;
-
-    s_event_tready <= '0';
-    m_reply_tdata  <= (others => '0');
-    m_reply_tvalid <= '0';
-
-    m_shadow_awaddr  <= (others => '0');
-    m_shadow_awlen   <= (others => '0');
-    m_shadow_awsize  <= "110";
-    m_shadow_awvalid <= '0';
-    m_shadow_wdata   <= (others => '0');
-    m_shadow_wstrb   <= (others => '0');
-    m_shadow_wlast   <= '1';
-    m_shadow_wvalid  <= '0';
-    m_shadow_bready  <= '0';
-    m_shadow_araddr  <= (others => '0');
-    m_shadow_arlen   <= (others => '0');
-    m_shadow_arsize  <= "110";
-    m_shadow_arvalid <= '0';
-    m_shadow_rready  <= '0';
-
-    o_status_code  <= fail_code;
-    o_status_entry <= fail_entry;
-    o_status_word  <= (others => '0');
-    o_status_addr  <= (others => '0');
-    o_blocks       <= blocks;
-    o_words        <= words;
-    o_syscalls     <= (others => '0');
-    o_xlat_misses  <= (others => '0');
-    o_tag_misses   <= (others => '0');
-    o_walks        <= (others => '0');
-    o_allocations  <= (others => '0');
-    o_mem_wait     <= (others => '0');
-
-    o_reg_tags   <= (others => '0');
-    o_ckpt_valid <= '0';
-    o_ckpt_block <= (others => '0');
-    o_ckpt_x     <= (others => '0');
-    o_ckpt_v     <= (others => '0');
+    execute : entity work.backend_execute
+        port map (
+            aclk                => aclk,
+            aresetn             => aresetn,
+            i_reset_cmd         => i_reset_cmd,
+            i_fetch_reset_done  => fetch_reset_done,
+            i_shadow_reset_done => shadow_reset_done,
+            i_shadow_flush_done => shadow_flush_done,
+            o_cmd_done          => o_cmd_done,
+            i_slot_valid        => slot_valid,
+            i_slot_data         => slot_head,
+            o_slot_pop          => slot_pop,
+            o_fill              => fill,
+            o_fill_n            => fill_n,
+            i_filled            => filled,
+            o_send_sel          => send_sel,
+            i_send_value        => send_value,
+            o_req_valid         => req_valid,
+            o_req_write         => req_write,
+            o_req_line          => req_line,
+            o_req_mask          => req_mask,
+            o_req_data          => req_data,
+            i_shadow_fail       => shadow_fail,
+            s_event_tready      => s_event_tready,
+            m_reply_tdata       => m_reply_tdata,
+            m_reply_tvalid      => m_reply_tvalid,
+            o_status_code       => o_status_code,
+            o_status_entry      => o_status_entry,
+            o_status_word       => o_status_word,
+            o_status_addr       => o_status_addr,
+            o_blocks            => o_blocks,
+            o_words             => o_words,
+            o_syscalls          => o_syscalls,
+            i_reg_sel           => i_reg_sel,
+            o_reg_tags          => o_reg_tags,
+            o_ckpt_valid        => o_ckpt_valid,
+            o_ckpt_block        => o_ckpt_block,
+            o_ckpt_x            => o_ckpt_x,
+            o_ckpt_v            => o_ckpt_v,
+            o_pop_valid         => o_pop_valid,
+            o_pop_data          => o_pop_data,
+            o_sread_valid       => o_sread_valid,
+            o_sread_index       => o_sread_index,
+            o_sread_value       => o_sread_value
+        );
 
 end architecture;

@@ -65,6 +65,8 @@ entity backend_fetch is
         s_item_tready : out std_logic;
 
         m_annot_araddr  : out std_logic_vector(39 downto 0);
+        m_annot_arlen   : out std_logic_vector(7 downto 0);
+        m_annot_arsize  : out std_logic_vector(2 downto 0);
         m_annot_arvalid : out std_logic;
         m_annot_arready : in  std_logic;
         m_annot_rdata   : in  std_logic_vector(511 downto 0);
@@ -240,6 +242,8 @@ begin
     s_item_tready <= '1' when state = F_IDLE and reset_pending = '0' else '0';
 
     m_annot_araddr  <= std_logic_vector(annot_base + resize(cur(25 downto 4) & "000000", 40));
+    m_annot_arlen   <= (others => '0');  -- one 64-byte beat
+    m_annot_arsize  <= "110";
     m_annot_arvalid <= '1' when state = F_MISS and ar_sent = '0' else '0';
     m_annot_rready  <= '1' when state = F_MISS and ar_sent = '1' else '0';
 
