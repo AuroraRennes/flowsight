@@ -40,16 +40,16 @@ entity backend_sends is
         i_reset_cmd : in std_logic;
 
         i_fill   : in  std_logic;
-        i_fill_n : in  unsigned(5 downto 0);
+        i_fill_n : in  std_logic_vector(5 downto 0);
         o_filled : out std_logic;
 
-        i_send_sel   : in  unsigned(4 downto 0);
+        i_send_sel   : in  std_logic_vector(4 downto 0);
         o_send_value : out std_logic_vector(63 downto 0);
 
         o_sp        : out std_logic_vector(63 downto 0);
         o_fp        : out std_logic_vector(63 downto 0);
-        o_sends     : out unsigned(63 downto 0);
-        o_send_wait : out unsigned(63 downto 0)
+        o_sends     : out std_logic_vector(63 downto 0);
+        o_send_wait : out std_logic_vector(63 downto 0)
     );
 end entity;
 
@@ -77,9 +77,9 @@ begin
     take          <= ready and s_send_tvalid;
     s_send_tready <= ready;
     o_filled      <= filled;
-    o_send_value  <= buf(to_integer(i_send_sel));
-    o_sends       <= sends;
-    o_send_wait   <= wait_count;
+    o_send_value  <= buf(to_integer(unsigned(i_send_sel)));
+    o_sends       <= std_logic_vector(sends);
+    o_send_wait   <= std_logic_vector(wait_count);
 
     -- The buffer: one write port (the next send of a fill), read by index
     write : process(aclk)
@@ -115,9 +115,9 @@ begin
             if i_fill = '1' then
                 assert got = want
                     report "backend_sends: a fill before the last one is filled" severity failure;
-                assert i_fill_n <= MAX_SENDS
+                assert unsigned(i_fill_n) <= MAX_SENDS
                     report "backend_sends: a fill of more than MAX_SENDS" severity failure;
-                want    <= to_integer(i_fill_n);
+                want    <= to_integer(unsigned(i_fill_n));
                 got     <= 0;
                 filling <= '1';
             end if;

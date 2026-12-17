@@ -255,14 +255,14 @@ begin
             s_send_tready => s_send_tready,
             i_reset_cmd   => i_reset_cmd,
             i_fill        => fill,
-            i_fill_n      => unsigned(pop_data(31 downto 26)),
+            i_fill_n      => pop_data(31 downto 26),
             o_filled      => filled,
-            i_send_sel    => sread,
+            i_send_sel    => std_logic_vector(sread),
             o_send_value  => send_value,
             o_sp          => o_sp,
             o_fp          => o_fp,
-            o_sends       => o_sends,
-            o_send_wait   => o_send_wait
+            unsigned(o_sends) => o_sends,
+            unsigned(o_send_wait) => o_send_wait
         );
 
     -- Execute, a placeholder: takes a slot each cycle, and after a header its sends

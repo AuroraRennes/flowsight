@@ -61,9 +61,9 @@ begin
             aclk => aclk, aresetn => aresetn,
             s_send_tdata => send_tdata, s_send_tvalid => send_tvalid, s_send_tready => send_tready,
             i_reset_cmd => reset_cmd,
-            i_fill => fill, i_fill_n => fill_n, o_filled => filled,
-            i_send_sel => send_sel, o_send_value => send_value,
-            o_sp => sp, o_fp => fp, o_sends => sends, o_send_wait => send_wait
+            i_fill => fill, i_fill_n => std_logic_vector(fill_n), o_filled => filled,
+            i_send_sel => std_logic_vector(send_sel), o_send_value => send_value,
+            o_sp => sp, o_fp => fp, unsigned(o_sends) => sends, unsigned(o_send_wait) => send_wait
         );
 
     -- The send stream: a send offered stays until taken; a gap only comes before one
