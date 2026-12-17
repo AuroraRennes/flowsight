@@ -202,18 +202,18 @@ begin
         port map (
             aclk            => aclk,
             aresetn         => aresetn,
-            i_annot_base    => i_annot_base,
-            i_annot_words   => i_annot_words,
-            i_entries       => i_entries,
+            i_annot_base    => std_logic_vector(i_annot_base),
+            i_annot_words   => std_logic_vector(i_annot_words),
+            i_entries       => std_logic_vector(i_entries),
             i_record_we     => i_record_we,
-            i_record_addr   => i_record_addr,
+            i_record_addr   => std_logic_vector(i_record_addr),
             i_record_data   => i_record_data,
             i_reset_cmd     => i_reset_cmd,
             o_reset_done    => reset_done,
             s_item_tdata    => s_item_tdata,
             s_item_tvalid   => s_item_tvalid,
             s_item_tready   => s_item_tready,
-            m_annot_araddr  => m_annot_araddr,
+            unsigned(m_annot_araddr) => m_annot_araddr,
             m_annot_arvalid => m_annot_arvalid,
             m_annot_arready => m_annot_arready,
             m_annot_rdata   => m_annot_rdata,
@@ -223,7 +223,7 @@ begin
             o_slot_push     => slot_push,
             o_slot_data     => slot_data,
             i_slot_full     => slot_full,
-            o_annot_misses  => o_annot_misses
+            unsigned(o_annot_misses) => o_annot_misses
         );
 
     queue : entity work.backend_fifo

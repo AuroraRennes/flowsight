@@ -119,15 +119,17 @@ begin
         )
         port map (
             aclk => aclk, aresetn => aresetn,
-            i_annot_base => BASE, i_annot_words => annot_words, i_entries => entries,
-            i_record_we => record_we, i_record_addr => record_addr, i_record_data => record_data,
+            i_annot_base => std_logic_vector(BASE), i_annot_words => std_logic_vector(annot_words),
+            i_entries => std_logic_vector(entries),
+            i_record_we => record_we, i_record_addr => std_logic_vector(record_addr),
+            i_record_data => record_data,
             i_reset_cmd => reset_cmd, o_reset_done => reset_done,
             s_item_tdata => item_tdata, s_item_tvalid => item_tvalid, s_item_tready => item_tready,
-            m_annot_araddr => araddr, m_annot_arvalid => arvalid, m_annot_arready => arready,
+            unsigned(m_annot_araddr) => araddr, m_annot_arvalid => arvalid, m_annot_arready => arready,
             m_annot_rdata => rdata, m_annot_rresp => rresp, m_annot_rvalid => rvalid,
             m_annot_rready => rready,
             o_slot_push => slot_push, o_slot_data => slot_data, i_slot_full => slot_full,
-            o_annot_misses => misses
+            unsigned(o_annot_misses) => misses
         );
 
     -- The annotation memory: one read at a time, from axi_mem's store

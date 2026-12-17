@@ -49,12 +49,12 @@ entity backend_fetch is
         aclk    : in std_logic;
         aresetn : in std_logic;
 
-        i_annot_base  : in unsigned(39 downto 0);
-        i_annot_words : in unsigned(25 downto 0);
-        i_entries     : in unsigned(31 downto 0);
+        i_annot_base  : in std_logic_vector(39 downto 0);
+        i_annot_words : in std_logic_vector(25 downto 0);
+        i_entries     : in std_logic_vector(31 downto 0);
 
         i_record_we   : in std_logic;
-        i_record_addr : in unsigned(31 downto 0);
+        i_record_addr : in std_logic_vector(31 downto 0);
         i_record_data : in std_logic_vector(31 downto 0);
 
         i_reset_cmd  : in  std_logic;
@@ -64,7 +64,7 @@ entity backend_fetch is
         s_item_tvalid : in  std_logic;
         s_item_tready : out std_logic;
 
-        m_annot_araddr  : out unsigned(39 downto 0);
+        m_annot_araddr  : out std_logic_vector(39 downto 0);
         m_annot_arvalid : out std_logic;
         m_annot_arready : in  std_logic;
         m_annot_rdata   : in  std_logic_vector(511 downto 0);
@@ -76,7 +76,7 @@ entity backend_fetch is
         o_slot_data : out std_logic_vector(SLOT_BITS - 1 downto 0);
         i_slot_full : in  std_logic;
 
-        o_annot_misses : out unsigned(63 downto 0)
+        o_annot_misses : out std_logic_vector(63 downto 0)
     );
 end entity;
 
@@ -150,6 +150,11 @@ architecture rtl of backend_fetch is
 
     signal misses : unsigned(63 downto 0);
 
+    signal annot_base  : unsigned(39 downto 0);
+    signal annot_words : word_t;
+    signal entries     : unsigned(31 downto 0);
+    signal record_addr : unsigned(31 downto 0);
+
     function index_of(w : word_t) return unsigned is
     begin
         return w(TAG_LOW - 1 downto 4);
@@ -162,11 +167,16 @@ architecture rtl of backend_fetch is
 
 begin
 
+    annot_base  <= unsigned(i_annot_base);
+    annot_words <= unsigned(i_annot_words);
+    entries     <= unsigned(i_entries);
+    record_addr <= unsigned(i_record_addr);
+
     assert ANNOT_LINES >= 2 and 2 ** INDEX_BITS = ANNOT_LINES
         report "backend_fetch: ANNOT_LINES must be a power of two, at least 2" severity failure;
 
     -- Records: port A takes the writes, ports A and B read j and j + 1
-    rec_addr_a <= i_record_addr(REC_BITS - 1 downto 0) when i_record_we = '1'
+    rec_addr_a <= record_addr(REC_BITS - 1 downto 0) when i_record_we = '1'
                   else j(REC_BITS - 1 downto 0);
     rec_addr_b <= j(REC_BITS - 1 downto 0) + 1;
 
@@ -174,7 +184,7 @@ begin
     begin
         if rising_edge(aclk) then
             if i_record_we = '1' then
-                if i_record_addr < MAX_ENTRIES then
+                if record_addr < MAX_ENTRIES then
                     records(to_integer(rec_addr_a)) <= i_record_data;
                 end if;
             else
@@ -229,7 +239,7 @@ begin
                      else '0';
     s_item_tready <= '1' when state = F_IDLE and reset_pending = '0' else '0';
 
-    m_annot_araddr  <= i_annot_base + resize(cur(25 downto 4) & "000000", 40);
+    m_annot_araddr  <= std_logic_vector(annot_base + resize(cur(25 downto 4) & "000000", 40));
     m_annot_arvalid <= '1' when state = F_MISS and ar_sent = '0' else '0';
     m_annot_rready  <= '1' when state = F_MISS and ar_sent = '1' else '0';
 
@@ -241,7 +251,7 @@ begin
                    when state = F_HEADER
                    else SLOT_WORD & x"00000000" & word;
 
-    o_annot_misses <= misses;
+    o_annot_misses <= std_logic_vector(misses);
 
     fsm : process(aclk)
         variable first : unsigned(32 downto 0);
@@ -297,7 +307,7 @@ begin
                     end if;
 
                 when F_ENTRY =>
-                    if j >= i_entries or j >= MAX_ENTRIES then
+                    if j >= entries or j >= MAX_ENTRIES then
                         fail(FAIL_UNKNOWN);
                     else
                         state <= F_RECORD;
@@ -305,8 +315,8 @@ begin
 
                 when F_RECORD =>
                     start := unsigned(rec_a(25 downto 0));
-                    if j + 1 >= i_entries or j + 1 >= MAX_ENTRIES then
-                        stop := i_annot_words;
+                    if j + 1 >= entries or j + 1 >= MAX_ENTRIES then
+                        stop := annot_words;
                     else
                         stop := unsigned(rec_b(25 downto 0));
                     end if;
@@ -314,7 +324,7 @@ begin
                     count  <= stop - start;
                     cur    <= start;
                     stop_w <= stop;
-                    if stop < start or stop > i_annot_words
+                    if stop < start or stop > annot_words
                         or unsigned(rec_a(31 downto 26)) > MAX_SENDS then
                         fail(FAIL_RECORD);
                     else
