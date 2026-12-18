@@ -26,25 +26,25 @@ entity drain_seq is
     generic (
         CACHE_LINES : positive := 256;  -- target cache lines, a power of two
         STACK_DEPTH : positive := 4;    -- signal handlers nested
-        MAX_SKIPS   : positive := 8     -- untracked ranges
+        MAX_SKIPS   : positive := 8     -- untracked ranges, at most 255
     );
     port (
         aclk    : in  std_logic;
         aresetn : in  std_logic;
 
         -- Configuration, held while running
-        i_table_base  : in unsigned(31 downto 0);  -- where .hbngbbt starts
-        i_table_size  : in unsigned(31 downto 0);  -- its size in bytes
-        i_index_base  : in unsigned(31 downto 0);  -- where .hbngidx starts
-        i_index_count : in unsigned(31 downto 0);  -- its records
-        i_work_cycles : in unsigned(7 downto 0);   -- extra cycles per block entered
+        i_table_base  : in std_logic_vector(31 downto 0);  -- where .hbngbbt starts
+        i_table_size  : in std_logic_vector(31 downto 0);  -- its size in bytes
+        i_index_base  : in std_logic_vector(31 downto 0);  -- where .hbngidx starts
+        i_index_count : in std_logic_vector(31 downto 0);  -- its records
+        i_work_cycles : in std_logic_vector(7 downto 0);   -- extra cycles per block entered
 
         -- Untracked ranges [lo, hi), written one at a time after reset
         i_skip_we    : in std_logic;
-        i_skip_sel   : in natural range 0 to MAX_SKIPS - 1;
-        i_skip_lo    : in unsigned(31 downto 0);
-        i_skip_hi    : in unsigned(31 downto 0);
-        i_skip_count : in natural range 0 to MAX_SKIPS;
+        i_skip_sel   : in std_logic_vector(7 downto 0);
+        i_skip_lo    : in std_logic_vector(31 downto 0);
+        i_skip_hi    : in std_logic_vector(31 downto 0);
+        i_skip_count : in std_logic_vector(7 downto 0);
 
         -- Events from the compactor
         s_event_tdata  : in  std_logic_vector(63 downto 0);
@@ -57,7 +57,7 @@ entity drain_seq is
         s_send_tready : out std_logic;
 
         -- Table memory
-        m_mem_araddr  : out unsigned(31 downto 0);
+        m_mem_araddr  : out std_logic_vector(31 downto 0);
         m_mem_arvalid : out std_logic;
         m_mem_arready : in  std_logic;
         m_mem_rdata   : in  std_logic_vector(31 downto 0);
@@ -66,28 +66,28 @@ entity drain_seq is
         -- The walk, for checking, one-cycle pulses: each block entered, each
         -- send taken with its instruction's address, each report
         o_visit_valid  : out std_logic;
-        o_visit_addr   : out unsigned(31 downto 0);
+        o_visit_addr   : out std_logic_vector(31 downto 0);
         o_send_valid   : out std_logic;
-        o_send_addr    : out unsigned(31 downto 0);
+        o_send_addr    : out std_logic_vector(31 downto 0);
         o_send_data    : out std_logic_vector(63 downto 0);
         o_report_valid : out std_logic;
         o_report_code  : out std_logic_vector(3 downto 0);
-        o_report_addr  : out unsigned(31 downto 0);
+        o_report_addr  : out std_logic_vector(31 downto 0);
         o_idle         : out std_logic;  -- waiting for an event
 
         -- Counters, saturating, cleared on reset
-        o_events          : out unsigned(31 downto 0);
-        o_blocks          : out unsigned(31 downto 0);  -- entered from their start
-        o_sends           : out unsigned(31 downto 0);
-        o_lookups         : out unsigned(31 downto 0);  -- branch targets, returns from the kernel
-        o_cache_hits      : out unsigned(31 downto 0);
-        o_mem_reads       : out unsigned(31 downto 0);
-        o_mem_wait_cycles : out unsigned(31 downto 0);  -- waiting for the table memory
-        o_send_stall      : out unsigned(31 downto 0);  -- cycles waiting for a send
-        o_busy_cycles     : out unsigned(31 downto 0);  -- not waiting for an event
-        o_reports         : out unsigned(31 downto 0);
-        o_signals         : out unsigned(31 downto 0);
-        o_untracked_atoms : out unsigned(31 downto 0)   -- atoms with no known block
+        o_events          : out std_logic_vector(31 downto 0);
+        o_blocks          : out std_logic_vector(31 downto 0);  -- entered from their start
+        o_sends           : out std_logic_vector(31 downto 0);
+        o_lookups         : out std_logic_vector(31 downto 0);  -- branch targets, returns from the kernel
+        o_cache_hits      : out std_logic_vector(31 downto 0);
+        o_mem_reads       : out std_logic_vector(31 downto 0);
+        o_mem_wait_cycles : out std_logic_vector(31 downto 0);  -- waiting for the table memory
+        o_send_stall      : out std_logic_vector(31 downto 0);  -- cycles waiting for a send
+        o_busy_cycles     : out std_logic_vector(31 downto 0);  -- not waiting for an event
+        o_reports         : out std_logic_vector(31 downto 0);
+        o_signals         : out std_logic_vector(31 downto 0);
+        o_untracked_atoms : out std_logic_vector(31 downto 0)   -- atoms with no known block
     );
 end entity;
 
@@ -169,6 +169,10 @@ architecture rtl of drain_seq is
     signal events, blocks, sends, lookups, cache_hits, mem_reads, mem_wait : unsigned(31 downto 0);
     signal send_stall, busy, reports, signals, untracked_atoms             : unsigned(31 downto 0);
 
+    -- The configuration
+    signal table_base, table_size, index_base, index_count : unsigned(31 downto 0);
+    signal work_cycles                                     : unsigned(7 downto 0);
+
     function line_of(target : unsigned(31 downto 0)) return natural is
     begin
         if LINE_BITS = 0 then
@@ -178,24 +182,31 @@ architecture rtl of drain_seq is
     end function;
 
 begin
+    assert MAX_SKIPS <= 255 report "drain_seq: MAX_SKIPS is at most 255" severity failure;
+
+    table_base  <= unsigned(i_table_base);
+    table_size  <= unsigned(i_table_size);
+    index_base  <= unsigned(i_index_base);
+    index_count <= unsigned(i_index_count);
+    work_cycles <= unsigned(i_work_cycles);
 
     s_event_tready <= '1' when state = S_IDLE else '0';
     s_send_tready  <= '1' when state = S_RUN_POP else '0';
     m_mem_arvalid  <= arvalid;
     o_idle         <= '1' when state = S_IDLE else '0';
 
-    o_events          <= events;
-    o_blocks          <= blocks;
-    o_sends           <= sends;
-    o_lookups         <= lookups;
-    o_cache_hits      <= cache_hits;
-    o_mem_reads       <= mem_reads;
-    o_mem_wait_cycles <= mem_wait;
-    o_send_stall      <= send_stall;
-    o_busy_cycles     <= busy;
-    o_reports         <= reports;
-    o_signals         <= signals;
-    o_untracked_atoms <= untracked_atoms;
+    o_events          <= std_logic_vector(events);
+    o_blocks          <= std_logic_vector(blocks);
+    o_sends           <= std_logic_vector(sends);
+    o_lookups         <= std_logic_vector(lookups);
+    o_cache_hits      <= std_logic_vector(cache_hits);
+    o_mem_reads       <= std_logic_vector(mem_reads);
+    o_mem_wait_cycles <= std_logic_vector(mem_wait);
+    o_send_stall      <= std_logic_vector(send_stall);
+    o_busy_cycles     <= std_logic_vector(busy);
+    o_reports         <= std_logic_vector(reports);
+    o_signals         <= std_logic_vector(signals);
+    o_untracked_atoms <= std_logic_vector(untracked_atoms);
 
     walk : process(aclk)
         variable e          : std_logic;
@@ -211,13 +222,13 @@ begin
         begin
             o_report_valid <= '1';
             o_report_code  <= code;
-            o_report_addr  <= addr;
+            o_report_addr  <= std_logic_vector(addr);
             reports        <= sat_inc(reports);
         end procedure;
 
         procedure read_word(addr : unsigned(31 downto 0); ret : state_t) is
         begin
-            m_mem_araddr <= addr;
+            m_mem_araddr <= std_logic_vector(addr);
             arvalid      <= '1';
             mem_ret      <= ret;
             mem_reads    <= sat_inc(mem_reads);
@@ -263,9 +274,9 @@ begin
                 signals         <= (others => '0');
                 untracked_atoms <= (others => '0');
             else
-                if i_skip_we = '1' then
-                    skip_lo(i_skip_sel) <= i_skip_lo;
-                    skip_hi(i_skip_sel) <= i_skip_hi;
+                if i_skip_we = '1' and unsigned(i_skip_sel) < MAX_SKIPS then
+                    skip_lo(to_integer(unsigned(i_skip_sel))) <= unsigned(i_skip_lo);
+                    skip_hi(to_integer(unsigned(i_skip_sel))) <= unsigned(i_skip_hi);
                 end if;
                 if state /= S_IDLE then
                     busy <= sat_inc(busy);
@@ -469,7 +480,7 @@ begin
                                     state   <= ret_state;
                                 end if;
                             else
-                                m := i_table_base + cur.offset + shift_left(resize(sb(17 downto 2), 32), 2);
+                                m := table_base + cur.offset + shift_left(resize(sb(17 downto 2), 32), 2);
                                 read_word(m, S_RUN_IDX);
                             end if;
                         else
@@ -487,7 +498,7 @@ begin
                     when S_RUN_POP =>
                         if s_send_tvalid = '1' then
                             o_send_valid <= '1';
-                            o_send_addr  <= cur.addr + shift_left(resize(send_idx, 32), 2);
+                            o_send_addr  <= std_logic_vector(cur.addr + shift_left(resize(send_idx, 32), 2));
                             o_send_data  <= s_send_tdata;
                             sends        <= sat_inc(sends);
                             cur.si       <= cur.si + 1;
@@ -503,7 +514,7 @@ begin
 
                     when S_NEXT_ENTRY =>
                         m := next_offset(cur.offset, cur.nsends);
-                        if m >= i_table_size then
+                        if m >= table_size then
                             report_lost(REPORT_OFF_TABLE, cur.addr);
                             cur.valid <= '0';
                             state     <= ret_state;
@@ -540,7 +551,7 @@ begin
                             state      <= S_ENTER;
                         else
                             lo    <= (others => '0');
-                            hi    <= i_index_count;
+                            hi    <= index_count;
                             state <= S_SEARCH;
                         end if;
 
@@ -548,14 +559,14 @@ begin
                         if lo < hi then
                             m   := shift_right(lo + hi, 1);
                             mid <= m;
-                            read_word(i_index_base + shift_left(m, 3), S_SEARCH_CMP);
+                            read_word(index_base + shift_left(m, 3), S_SEARCH_CMP);
                         else
                             state <= S_SKIP;
                         end if;
 
                     when S_SEARCH_CMP =>
                         if unsigned(mem_data) = go_target then
-                            read_word(i_index_base + shift_left(mid, 3) + 4, S_SEARCH_OFF);
+                            read_word(index_base + shift_left(mid, 3) + 4, S_SEARCH_OFF);
                         elsif unsigned(mem_data) < go_target then
                             lo    <= mid + 1;
                             state <= S_SEARCH;
@@ -576,7 +587,7 @@ begin
                     when S_SKIP =>
                         skipped := false;
                         for k in 0 to MAX_SKIPS - 1 loop
-                            if k < i_skip_count
+                            if k < unsigned(i_skip_count)
                                and skip_lo(k) <= go_target and go_target < skip_hi(k) then
                                 skipped := true;
                             end if;
@@ -599,11 +610,11 @@ begin
                     ----------------------------------------------------------------------------
 
                     when S_ENTER =>
-                        read_word(i_table_base + enter_off, S_ENTER_W0);
+                        read_word(table_base + enter_off, S_ENTER_W0);
 
                     when S_ENTER_W0 =>
                         cur.addr <= unsigned(mem_data);
-                        read_word(i_table_base + enter_off + 8, S_ENTER_W2);
+                        read_word(table_base + enter_off + 8, S_ENTER_W2);
 
                     when S_ENTER_W2 =>
                         cur.valid     <= '1';
@@ -616,9 +627,9 @@ begin
                         cur.pos       <= (others => '0');
                         pair_ok       <= '0';
                         o_visit_valid <= '1';
-                        o_visit_addr  <= cur.addr;
+                        o_visit_addr  <= std_logic_vector(cur.addr);
                         blocks        <= sat_inc(blocks);
-                        work_cnt      <= i_work_cycles;
+                        work_cnt      <= work_cycles;
                         state         <= S_WORK;
 
                     when S_WORK =>
