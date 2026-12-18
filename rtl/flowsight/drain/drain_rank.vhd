@@ -24,31 +24,31 @@ entity drain_rank is
     generic (
         MAX_GROUPS  : positive := 2 ** 14;  -- groups of 64 instructions
         MAX_ENTRIES : positive := 2 ** 17;  -- the entries an answer can number
-        TAGS        : positive := 8;
+        TAGS        : positive := 8;        -- at least 2
         LATENCY     : positive := 3         -- cycles from a request to its answer, at least 3
     );
     port (
         aclk : in std_logic;
 
         -- Configuration, held while running
-        i_rank_size : in unsigned(31 downto 0);  -- the instructions
-        i_entries   : in unsigned(31 downto 0);
+        i_rank_size : in std_logic_vector(31 downto 0);  -- the instructions
+        i_entries   : in std_logic_vector(31 downto 0);
 
         -- The table, one word at a time (TABLE_RANK_BITS, TABLE_RANK_COUNTS)
         i_we   : in std_logic;
         i_sel  : in std_logic_vector(1 downto 0);
-        i_addr : in unsigned(31 downto 0);
+        i_addr : in std_logic_vector(31 downto 0);
         i_data : in std_logic_vector(63 downto 0);
 
         s_valid  : in std_logic;
-        s_tag    : in natural range 0 to TAGS - 1;
-        s_offset : in unsigned(31 downto 0);  -- the address less the rank's base
+        s_tag    : in std_logic_vector(clog2(TAGS) - 1 downto 0);
+        s_offset : in std_logic_vector(31 downto 0);  -- the address less the rank's base
         s_split  : in std_logic;
 
         m_valid : out std_logic;
-        m_tag   : out natural range 0 to TAGS - 1;
+        m_tag   : out std_logic_vector(clog2(TAGS) - 1 downto 0);
         m_ok    : out std_logic;              -- lookup: a block starts there; split: in the rank
-        m_entry : out unsigned(31 downto 0);
+        m_entry : out std_logic_vector(31 downto 0);
         m_start : out std_logic               -- split: the address starts the entry
     );
 end entity;
@@ -123,20 +123,24 @@ architecture rtl of drain_rank is
 
     signal ans : answer_t := ('0', 0, '0', (others => '0'), '0');
 
+    signal rank_size : unsigned(31 downto 0);
+
 begin
 
     assert LATENCY >= 3 report "drain_rank: LATENCY is at least 3" severity failure;
+
+    rank_size <= unsigned(i_rank_size);
     assert 2 ** GROUP_BITS = MAX_GROUPS
         report "drain_rank: MAX_GROUPS is a power of two" severity failure;
 
     tables : process(aclk)
     begin
         if rising_edge(aclk) then
-            if i_we = '1' and i_addr < MAX_GROUPS then
+            if i_we = '1' and unsigned(i_addr) < MAX_GROUPS then
                 if i_sel = TABLE_RANK_BITS then
-                    bits_mem(to_integer(i_addr)) <= i_data;
+                    bits_mem(to_integer(unsigned(i_addr))) <= i_data;
                 elsif i_sel = TABLE_RANK_COUNTS then
-                    count_mem(to_integer(i_addr)) <= unsigned(i_data(31 downto 0));
+                    count_mem(to_integer(unsigned(i_addr))) <= unsigned(i_data(31 downto 0));
                 end if;
             end if;
         end if;
@@ -149,10 +153,10 @@ begin
         variable i    : unsigned(29 downto 0);
     begin
         if rising_edge(aclk) then
-            diff := s_offset;
+            diff := unsigned(s_offset);
             i    := diff(31 downto 2);
             stages(0).valid <= s_valid;
-            stages(0).tag   <= s_tag;
+            stages(0).tag   <= to_integer(unsigned(s_tag));
             stages(0).split <= s_split;
             -- a split counts the instruction's own bit: the entry containing it is that count - 1
             for b in 0 to 63 loop
@@ -166,10 +170,10 @@ begin
                     stages(0).at(b) <= '1';
                 end if;
             end loop;
-            if diff(1 downto 0) /= "00" or i > i_rank_size or (s_split = '0' and i = i_rank_size)
-               or (i < i_rank_size and i(29 downto 6) >= MAX_GROUPS) then
+            if diff(1 downto 0) /= "00" or i > rank_size or (s_split = '0' and i = rank_size)
+               or (i < rank_size and i(29 downto 6) >= MAX_GROUPS) then
                 stages(0).place <= OUTSIDE_RANK;
-            elsif i = i_rank_size then
+            elsif i = rank_size then
                 stages(0).place <= AT_END;
             else
                 stages(0).place <= IN_GROUP;
@@ -208,7 +212,7 @@ begin
                     ans.start <= '0';
                 when AT_END =>
                     ans.ok    <= '1';
-                    ans.entry <= i_entries;
+                    ans.entry <= unsigned(i_entries);
                     ans.start <= '1';
                 when IN_GROUP =>
                     ans.start <= starts;
@@ -234,9 +238,9 @@ begin
     end process;
 
     m_valid <= ans.valid;
-    m_tag   <= ans.tag;
+    m_tag   <= std_logic_vector(to_unsigned(ans.tag, clog2(TAGS)));
     m_ok    <= ans.ok;
-    m_entry <= ans.entry;
+    m_entry <= std_logic_vector(ans.entry);
     m_start <= ans.start;
 
 end architecture;

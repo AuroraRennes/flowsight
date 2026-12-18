@@ -13,32 +13,39 @@ use work.drain_pkg.all;
 -- tag, also given one-hot in m_hit. A record past the table (at i_entries or
 -- after) reads as zero. The answer also gives the run's last entry, the entry
 -- after it, and whether that one is past the table.
+--
+-- Each per-port field is a vector of all ports' fields, port p's in bits
+-- (p + 1) * width - 1 downto p * width; a tag is clog2(TAGS) bits.
 
 entity drain_runs is
     generic (
         MAX_ENTRIES : positive := 2 ** 17;
         PORTS       : positive := 2;
-        TAGS        : positive := 8;
+        TAGS        : positive := 8;  -- at least 2
         LATENCY     : positive := 3   -- cycles from a request to its answer, at least 3
     );
     port (
         aclk : in std_logic;
 
-        i_entries : in unsigned(31 downto 0);  -- configuration, held while running
+        i_entries : in std_logic_vector(31 downto 0);  -- configuration, held while running
 
         -- The table, one record at a time
         i_we   : in std_logic;
-        i_addr : in unsigned(31 downto 0);
+        i_addr : in std_logic_vector(31 downto 0);
         i_data : in std_logic_vector(16 downto 0);
 
         s_valid : in std_logic_vector(PORTS - 1 downto 0);
-        s_tag   : in tag_array_t(0 to PORTS - 1);
-        s_entry : in entry_array_t(0 to PORTS - 1);
+        s_tag   : in std_logic_vector(PORTS * clog2(TAGS) - 1 downto 0);
+        s_entry : in std_logic_vector(PORTS * 32 - 1 downto 0);
 
         m_valid : out std_logic_vector(PORTS - 1 downto 0);
-        m_tag   : out tag_array_t(0 to PORTS - 1);
+        m_tag   : out std_logic_vector(PORTS * clog2(TAGS) - 1 downto 0);
         m_hit   : out std_logic_vector(PORTS * TAGS - 1 downto 0);  -- bit p * TAGS + tag: valid with that tag
-        m_run   : out run_array_t(0 to PORTS - 1)
+        m_length : out std_logic_vector(PORTS * 6 - 1 downto 0);   -- the entries after this one in its run
+        m_sends  : out std_logic_vector(PORTS * 11 - 1 downto 0);  -- the run's sends
+        m_last   : out std_logic_vector(PORTS * 32 - 1 downto 0);  -- the run's last entry
+        m_next   : out std_logic_vector(PORTS * 32 - 1 downto 0);  -- the entry after it
+        m_off    : out std_logic_vector(PORTS - 1 downto 0)        -- that entry is past the table
     );
 end entity;
 
@@ -46,6 +53,7 @@ architecture rtl of drain_runs is
 
     -- Entry numbers, 0 to MAX_ENTRIES
     constant ENTRY_BITS : positive := clog2(MAX_ENTRIES + 1);
+    constant TAG_BITS   : positive := clog2(TAGS);
     subtype entry_t is unsigned(ENTRY_BITS - 1 downto 0);
 
     type word_array_t is array (natural range <>) of std_logic_vector(16 downto 0);
@@ -106,8 +114,8 @@ begin
     tables : process(aclk)
     begin
         if rising_edge(aclk) then
-            if i_we = '1' and i_addr < MAX_ENTRIES then
-                mem(to_integer(i_addr)) <= i_data;
+            if i_we = '1' and unsigned(i_addr) < MAX_ENTRIES then
+                mem(to_integer(unsigned(i_addr))) <= i_data;
             end if;
         end if;
     end process;
@@ -116,21 +124,23 @@ begin
     read : process(aclk)
         variable left : unsigned(ENTRY_BITS downto 0);
         variable len  : unsigned(5 downto 0);
+        variable e    : unsigned(31 downto 0);
     begin
         if rising_edge(aclk) then
             for p in 0 to PORTS - 1 loop
+                e := unsigned(s_entry((p + 1) * 32 - 1 downto p * 32));
                 reqs(p).valid <= s_valid(p);
-                reqs(p).tag   <= s_tag(p);
-                reqs(p).entry <= to_integer(s_entry(p) mod MAX_ENTRIES);
-                reqs(p).full  <= resize(s_entry(p), ENTRY_BITS);
-                reqs(p).succ  <= resize(s_entry(p), ENTRY_BITS) + 1;
+                reqs(p).tag   <= to_integer(unsigned(s_tag((p + 1) * TAG_BITS - 1 downto p * TAG_BITS)));
+                reqs(p).entry <= to_integer(e mod MAX_ENTRIES);
+                reqs(p).full  <= resize(e, ENTRY_BITS);
+                reqs(p).succ  <= resize(e, ENTRY_BITS) + 1;
 
                 pipes(p)(0).valid <= reqs(p).valid;
                 pipes(p)(0).tag   <= reqs(p).tag;
                 pipes(p)(0).entry <= reqs(p).full;
                 pipes(p)(0).succ  <= reqs(p).succ;
                 pipes(p)(0).held  <= '1';
-                left := ('0' & resize(i_entries, ENTRY_BITS)) - ('0' & reqs(p).succ);
+                left := ('0' & resize(unsigned(i_entries), ENTRY_BITS)) - ('0' & reqs(p).succ);
                 if left(ENTRY_BITS) = '1' then  -- the entry is past the table
                     pipes(p)(0).held <= '0';
                     pipes(p)(0).room <= (others => '0');
@@ -168,14 +178,16 @@ begin
     end process;
 
     answers : for p in 0 to PORTS - 1 generate
-        m_valid(p)      <= pipes(p)(LATENCY - 2).valid;
-        m_tag(p)        <= pipes(p)(LATENCY - 2).tag;
+        m_valid(p) <= pipes(p)(LATENCY - 2).valid;
+        m_tag((p + 1) * TAG_BITS - 1 downto p * TAG_BITS)
+            <= std_logic_vector(to_unsigned(pipes(p)(LATENCY - 2).tag, TAG_BITS));
         m_hit((p + 1) * TAGS - 1 downto p * TAGS) <= pipes(p)(LATENCY - 2).hit;
-        m_run(p).length <= unsigned(pipes(p)(LATENCY - 2).word(5 downto 0));
-        m_run(p).sends  <= unsigned(pipes(p)(LATENCY - 2).word(16 downto 6));
-        m_run(p).last   <= resize(pipes(p)(LATENCY - 2).last, 32);
-        m_run(p).next_k <= resize(pipes(p)(LATENCY - 2).next_k, 32);
-        m_run(p).off    <= pipes(p)(LATENCY - 2).off;
+        m_length((p + 1) * 6 - 1 downto p * 6)    <= pipes(p)(LATENCY - 2).word(5 downto 0);
+        m_sends((p + 1) * 11 - 1 downto p * 11)   <= pipes(p)(LATENCY - 2).word(16 downto 6);
+        m_last((p + 1) * 32 - 1 downto p * 32)    <= std_logic_vector(resize(pipes(p)(LATENCY - 2).last, 32));
+        m_next((p + 1) * 32 - 1 downto p * 32)
+            <= std_logic_vector(resize(pipes(p)(LATENCY - 2).next_k, 32));
+        m_off(p)   <= pipes(p)(LATENCY - 2).off;
     end generate;
 
 end architecture;

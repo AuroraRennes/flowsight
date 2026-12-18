@@ -406,6 +406,19 @@ architecture rtl of drain_pipe is
     signal runs_m_hit   : std_logic_vector(RECORD_PORTS * TAGS - 1 downto 0);
     signal runs_m_run   : run_array_t(0 to RECORD_PORTS - 1);
 
+    -- The tables' ports, as vectors (drain_rank, drain_runs)
+    constant TAG_BITS : positive := clog2(TAGS);
+    signal rank_s_tag_v   : std_logic_vector(TAG_BITS - 1 downto 0);
+    signal rank_m_tag_v   : std_logic_vector(TAG_BITS - 1 downto 0);
+    signal runs_s_tag_v   : std_logic_vector(RECORD_PORTS * TAG_BITS - 1 downto 0);
+    signal runs_s_entry_v : std_logic_vector(RECORD_PORTS * 32 - 1 downto 0);
+    signal runs_m_tag_v   : std_logic_vector(RECORD_PORTS * TAG_BITS - 1 downto 0);
+    signal runs_m_length  : std_logic_vector(RECORD_PORTS * 6 - 1 downto 0);
+    signal runs_m_sends   : std_logic_vector(RECORD_PORTS * 11 - 1 downto 0);
+    signal runs_m_last    : std_logic_vector(RECORD_PORTS * 32 - 1 downto 0);
+    signal runs_m_next    : std_logic_vector(RECORD_PORTS * 32 - 1 downto 0);
+    signal runs_m_off     : std_logic_vector(RECORD_PORTS - 1 downto 0);
+
     signal rank_we, runs_we : std_logic;
     signal rank_read        : std_logic;
     signal runs_reads       : std_logic_vector(RECORD_PORTS - 1 downto 0);
@@ -467,20 +480,20 @@ begin
         )
         port map (
             aclk        => aclk,
-            i_rank_size => i_rank_size,
-            i_entries   => i_entries,
+            i_rank_size => std_logic_vector(i_rank_size),
+            i_entries   => std_logic_vector(i_entries),
             i_we        => rank_we,
             i_sel       => i_table_sel,
-            i_addr      => i_table_addr,
+            i_addr      => std_logic_vector(i_table_addr),
             i_data      => i_table_data,
             s_valid     => rank_s_valid,
-            s_tag       => rank_s_tag,
-            s_offset    => rank_s_offset,
+            s_tag       => rank_s_tag_v,
+            s_offset    => std_logic_vector(rank_s_offset),
             s_split     => rank_s_split,
             m_valid     => rank_m_valid,
-            m_tag       => rank_m_tag,
+            m_tag       => rank_m_tag_v,
             m_ok        => rank_m_ok,
-            m_entry     => rank_m_entry,
+            unsigned(m_entry) => rank_m_entry,
             m_start     => rank_m_start
         );
 
@@ -493,18 +506,37 @@ begin
         )
         port map (
             aclk      => aclk,
-            i_entries => i_entries,
+            i_entries => std_logic_vector(i_entries),
             i_we      => runs_we,
-            i_addr    => i_table_addr,
+            i_addr    => std_logic_vector(i_table_addr),
             i_data    => i_table_data(16 downto 0),
             s_valid   => runs_s_valid,
-            s_tag     => runs_s_tag,
-            s_entry   => runs_s_entry,
+            s_tag     => runs_s_tag_v,
+            s_entry   => runs_s_entry_v,
             m_valid   => runs_m_valid,
-            m_tag     => runs_m_tag,
+            m_tag     => runs_m_tag_v,
             m_hit     => runs_m_hit,
-            m_run     => runs_m_run
+            m_length  => runs_m_length,
+            m_sends   => runs_m_sends,
+            m_last    => runs_m_last,
+            m_next    => runs_m_next,
+            m_off     => runs_m_off
         );
+
+    rank_s_tag_v <= std_logic_vector(to_unsigned(rank_s_tag, TAG_BITS));
+    rank_m_tag   <= to_integer(unsigned(rank_m_tag_v));
+
+    runs_ports : for p in 0 to RECORD_PORTS - 1 generate
+        runs_s_tag_v((p + 1) * TAG_BITS - 1 downto p * TAG_BITS)
+            <= std_logic_vector(to_unsigned(runs_s_tag(p), TAG_BITS));
+        runs_s_entry_v((p + 1) * 32 - 1 downto p * 32) <= std_logic_vector(runs_s_entry(p));
+        runs_m_tag(p) <= to_integer(unsigned(runs_m_tag_v((p + 1) * TAG_BITS - 1 downto p * TAG_BITS)));
+        runs_m_run(p).length <= unsigned(runs_m_length((p + 1) * 6 - 1 downto p * 6));
+        runs_m_run(p).sends  <= unsigned(runs_m_sends((p + 1) * 11 - 1 downto p * 11));
+        runs_m_run(p).last   <= unsigned(runs_m_last((p + 1) * 32 - 1 downto p * 32));
+        runs_m_run(p).next_k <= unsigned(runs_m_next((p + 1) * 32 - 1 downto p * 32));
+        runs_m_run(p).off    <= runs_m_off(p);
+    end generate;
 
     skips : process(aclk)
     begin
