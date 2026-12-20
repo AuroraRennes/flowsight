@@ -1,8 +1,8 @@
 ## FlowSight: tracking information flow through CoreSight
 
 Vivado project for the FlowSight hardware on the ZCU104: the Zynq MPSoC with CoreSight trace
-routed to the PL, the CoreSight decoder, and a MicroBlaze-V as control plane. The tag-propagation
-coprocessor is not in the design yet.
+routed to the PL, the CoreSight decoder, and the tag-propagation coprocessor (the drain and the
+back end) on the PL DDR4.
 
 > The project uses [vivgit](https://github.com/QDucasse/vivgit) for reproducibility and versioning.
 > The decoder comes from [decode-sight](https://github.com/AuroraRennes/decode-sight), as a
@@ -27,20 +27,18 @@ make PROJECT=flowsight impl      # implementation, produces .xsa/.bit/.bin
 ```
 
 > `export PROJECT=flowsight` once avoids repeating it. See the vivgit README for the boot image,
-> the overlay, the MicroBlaze BSP and the block-design workflow (`update`, `NO_UPDATE=1`).
+> the overlay and the block-design workflow (`update`, `NO_UPDATE=1`).
 
 ### Layout
 
 | Path | Contents |
 |---|---|
 | `bd/flowsight.tcl` | block design |
-| `constraints/flowsight/` | PL DDR4 SODIMM, PMOD UART of the MicroBlaze, asynchronous clock groups |
+| `constraints/flowsight/` | PL DDR4 SODIMM, asynchronous clock groups |
 | `ext/decode-sight/` | decoder submodule; `rtl.ext` lists the directories used (`rtl/coresight-trace-decoder`, `rtl/stats`) |
-| `rtl/flowsight/drain/` | the drains (`drain_seq.vhd`, `drain_pipe.vhd`, `drain_pkg.vhd`), not in the block design yet |
+| `rtl/flowsight/drain/` | the drains (`drain_seq.vhd`, `drain_pipe.vhd`, `drain_pkg.vhd`) |
 | `sim/` | testbenches: `sim/insight/` those checked against InSight's files in `sim/data/`, `sim/models/` the AXI memory model and its own testbench |
 | `scripts/` | vivgit submodule |
-
-The MicroBlaze applications will go in `microblaze/`.
 
 ### Drain
 
@@ -109,24 +107,25 @@ The hand cases are copied from their build directory by `sim/data/backend_cases.
 
 ### Block design
 
-- **Zynq MPSoC:** trace over EMIO, 32-bit; `pl_clk0` (250 MHz) is both the PL trace clock and the
-  decoder clock.
+- **Zynq MPSoC:** trace over EMIO, 32-bit; `pl_clk0` (250 MHz) is the PL trace clock, the
+  decoder's and the coprocessor's; `pl_clk1` (250 MHz) runs the peripheral port.
+  `M_AXI_HPM0_LPD` reaches the decoder's registers, `M_AXI_HPM0_FPD` the PL DDR4.
 - **`coresight_decoder`** (`pl_clk0`): frame generator, deformatter, demux, ETM and STM compactors
   and decoders, plus:
   - `axi_interface_0`: decoder control (soft reset, trace range) and error counters;
   - `decoder_stats_0`: packet/atom statistics, fed by the ETM decoder outputs.
 
   The decoder outputs are not consumed by anything else yet.
-- **MicroBlaze-V** (`pl_clk3`, 300 MHz): 16 KB of LMB BRAM, MDM, UART on the PMOD, PL DDR4 through
-  `axi_smc_ddr`. Its peripheral SmartConnect crosses into the decoder clock domain.
+- **Coprocessor** (`pl_clk0`): `drain_0` (`drain_pipe`) gives its items to `backend_0`
+  (`backend`), whose annotation and shadow masters share `axi_smc_ddr` with the PS. Their other
+  ports are not connected yet (tied to 0 by the block design).
+- **PL DDR4** (4 GB SODIMM, 266 MHz UI clock): `axi_smc_ddr` crosses into its clock domain.
 
-| MicroBlaze address | Peripheral |
+| PS address | Peripheral |
 |---|---|
-| `0x0000_0000` | LMB BRAM (16 KB) |
-| `0x4000_0000` | PL DDR4 (1 GB) |
-| `0x8000_0000` | `axi_uartlite_mb` |
 | `0x8001_0000` | decoder `axi_interface` (4 KB), registers in `ext/decode-sight/rtl/README.md` |
 | `0x8002_0000` | `decoder_stats_lut` (4 KB), same README |
+| `0x4_0000_0000` | PL DDR4 (4 GB), at the same address for the back end's masters |
 
 ### History
 
