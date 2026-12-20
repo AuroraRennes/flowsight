@@ -29,8 +29,9 @@ entity drain_runs is
 
         i_entries : in std_logic_vector(31 downto 0);  -- configuration, held while running
 
-        -- The table, one record at a time
+        -- The table, one record at a time when i_sel is TABLE_RUNS
         i_we   : in std_logic;
+        i_sel  : in std_logic_vector(1 downto 0);
         i_addr : in std_logic_vector(31 downto 0);
         i_data : in std_logic_vector(16 downto 0);
 
@@ -114,7 +115,7 @@ begin
     tables : process(aclk)
     begin
         if rising_edge(aclk) then
-            if i_we = '1' and unsigned(i_addr) < MAX_ENTRIES then
+            if i_we = '1' and i_sel = TABLE_RUNS and unsigned(i_addr) < MAX_ENTRIES then
                 mem(to_integer(unsigned(i_addr))) <= i_data;
             end if;
         end if;
