@@ -46,7 +46,7 @@ if { [string first $scripts_vivado_version $current_vivado_version] == -1 } {
 
 # The design that will be created by this Tcl script contains the following 
 # module references:
-# backend, drain_pipe, etm_decoder, byte_stream_demux, frame_generator, byte_stream_compactor, stm_decoder, byte_stream_compactor, frame_deformatter, axi_interface, decoder_stats_lut
+# backend, drain_pipe, flowsight_ctrl, etm_decoder, byte_stream_demux, frame_generator, byte_stream_compactor, stm_decoder, byte_stream_compactor, frame_deformatter, axi_interface, decoder_stats_lut
 
 # Please add the sources of those modules before sourcing this Tcl script.
 
@@ -168,6 +168,7 @@ if { $bCheckModules == 1 } {
    set list_check_mods "\ 
 backend\
 drain_pipe\
+flowsight_ctrl\
 etm_decoder\
 byte_stream_demux\
 frame_generator\
@@ -1641,7 +1642,7 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   set axi_smc_peripheral [ create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 axi_smc_peripheral ]
   set_property -dict [list \
     CONFIG.NUM_CLKS {2} \
-    CONFIG.NUM_MI {2} \
+    CONFIG.NUM_MI {3} \
     CONFIG.NUM_SI {1} \
   ] $axi_smc_peripheral
 
@@ -1668,6 +1669,17 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
      return 1
    }
   
+  # Create instance: ctrl_0, and set properties
+  set block_name flowsight_ctrl
+  set block_cell_name ctrl_0
+  if { [catch {set ctrl_0 [create_bd_cell -type module -reference $block_name $block_cell_name] } errmsg] } {
+     catch {common::send_gid_msg -ssname BD::TCL -id 2095 -severity "ERROR" "Unable to add referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
+     return 1
+   } elseif { $ctrl_0 eq "" } {
+     catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
+     return 1
+   }
+  
   # Create instance: axi_smc_ddr, and set properties
   set axi_smc_ddr [ create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 axi_smc_ddr ]
   set_property -dict [list \
@@ -1681,6 +1693,7 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   connect_bd_intf_net -intf_net axi_smc_ddr_M00_AXI [get_bd_intf_pins axi_smc_ddr/M00_AXI] [get_bd_intf_pins pl_ddr4_sodimm/C0_DDR4_S_AXI]
   connect_bd_intf_net -intf_net axi_smc_peripheral_M01_AXI [get_bd_intf_pins axi_smc_peripheral/M00_AXI] [get_bd_intf_pins coresight_decoder/s_axi_ctrl]
   connect_bd_intf_net -intf_net axi_smc_peripheral_M02_AXI [get_bd_intf_pins axi_smc_peripheral/M01_AXI] [get_bd_intf_pins coresight_decoder/s_axi_stats]
+  connect_bd_intf_net -intf_net axi_smc_peripheral_M03_AXI [get_bd_intf_pins axi_smc_peripheral/M02_AXI] [get_bd_intf_pins ctrl_0/s_axi]
   connect_bd_intf_net -intf_net backend_0_m_annot [get_bd_intf_pins backend_0/m_annot] [get_bd_intf_pins axi_smc_ddr/S00_AXI]
   connect_bd_intf_net -intf_net backend_0_m_shadow [get_bd_intf_pins backend_0/m_shadow] [get_bd_intf_pins axi_smc_ddr/S01_AXI]
   connect_bd_intf_net -intf_net clk_300mhz [get_bd_intf_ports clk_300mhz] [get_bd_intf_pins pl_ddr4_sodimm/C0_SYS_CLK]
@@ -1694,8 +1707,79 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   [get_bd_pins axi_smc_peripheral/aresetn]
   connect_bd_net -net coresight_reset_250M_peripheral_aresetn  [get_bd_pins coresight_reset_250M/peripheral_aresetn] \
   [get_bd_pins coresight_decoder/aresetn] \
+  [get_bd_pins ctrl_0/aresetn]
+  connect_bd_net -net ctrl_0_o_core_aresetn  [get_bd_pins ctrl_0/o_core_aresetn] \
   [get_bd_pins backend_0/aresetn] \
   [get_bd_pins drain_0/aresetn]
+  connect_bd_net -net ctrl_0_o_irq  [get_bd_pins ctrl_0/o_irq] \
+  [get_bd_pins zynq_ultra_ps_pl/pl_ps_irq0]
+  connect_bd_net -net ctrl_0_o_rank_base  [get_bd_pins ctrl_0/o_rank_base] \
+  [get_bd_pins drain_0/i_rank_base]
+  connect_bd_net -net ctrl_0_o_rank_size  [get_bd_pins ctrl_0/o_rank_size] \
+  [get_bd_pins drain_0/i_rank_size]
+  connect_bd_net -net ctrl_0_o_entries  [get_bd_pins ctrl_0/o_entries] \
+  [get_bd_pins drain_0/i_entries] \
+  [get_bd_pins backend_0/i_entries]
+  connect_bd_net -net ctrl_0_o_table_we  [get_bd_pins ctrl_0/o_table_we] \
+  [get_bd_pins drain_0/i_table_we]
+  connect_bd_net -net ctrl_0_o_table_sel  [get_bd_pins ctrl_0/o_table_sel] \
+  [get_bd_pins drain_0/i_table_sel]
+  connect_bd_net -net ctrl_0_o_table_addr  [get_bd_pins ctrl_0/o_table_addr] \
+  [get_bd_pins drain_0/i_table_addr]
+  connect_bd_net -net ctrl_0_o_table_data  [get_bd_pins ctrl_0/o_table_data] \
+  [get_bd_pins drain_0/i_table_data]
+  connect_bd_net -net ctrl_0_o_skip_we  [get_bd_pins ctrl_0/o_skip_we] \
+  [get_bd_pins drain_0/i_skip_we]
+  connect_bd_net -net ctrl_0_o_skip_sel  [get_bd_pins ctrl_0/o_skip_sel] \
+  [get_bd_pins drain_0/i_skip_sel]
+  connect_bd_net -net ctrl_0_o_skip_lo  [get_bd_pins ctrl_0/o_skip_lo] \
+  [get_bd_pins drain_0/i_skip_lo]
+  connect_bd_net -net ctrl_0_o_skip_hi  [get_bd_pins ctrl_0/o_skip_hi] \
+  [get_bd_pins drain_0/i_skip_hi]
+  connect_bd_net -net ctrl_0_o_skip_count  [get_bd_pins ctrl_0/o_skip_count] \
+  [get_bd_pins drain_0/i_skip_count]
+  connect_bd_net -net drain_0_o_report_valid  [get_bd_pins drain_0/o_report_valid] \
+  [get_bd_pins ctrl_0/i_report_valid]
+  connect_bd_net -net drain_0_o_report_code  [get_bd_pins drain_0/o_report_code] \
+  [get_bd_pins ctrl_0/i_report_code]
+  connect_bd_net -net drain_0_o_report_addr  [get_bd_pins drain_0/o_report_addr] \
+  [get_bd_pins ctrl_0/i_report_addr]
+  connect_bd_net -net drain_0_o_idle  [get_bd_pins drain_0/o_idle] \
+  [get_bd_pins ctrl_0/i_idle]
+  connect_bd_net -net drain_0_o_too_large  [get_bd_pins drain_0/o_too_large] \
+  [get_bd_pins ctrl_0/i_too_large]
+  connect_bd_net -net ctrl_0_o_annot_base  [get_bd_pins ctrl_0/o_annot_base] \
+  [get_bd_pins backend_0/i_annot_base]
+  connect_bd_net -net ctrl_0_o_annot_words  [get_bd_pins ctrl_0/o_annot_words] \
+  [get_bd_pins backend_0/i_annot_words]
+  connect_bd_net -net ctrl_0_o_shadow_base  [get_bd_pins ctrl_0/o_shadow_base] \
+  [get_bd_pins backend_0/i_shadow_base]
+  connect_bd_net -net ctrl_0_o_shadow_limit  [get_bd_pins ctrl_0/o_shadow_limit] \
+  [get_bd_pins backend_0/i_shadow_limit]
+  connect_bd_net -net ctrl_0_o_record_we  [get_bd_pins ctrl_0/o_record_we] \
+  [get_bd_pins backend_0/i_record_we]
+  connect_bd_net -net ctrl_0_o_record_addr  [get_bd_pins ctrl_0/o_record_addr] \
+  [get_bd_pins backend_0/i_record_addr]
+  connect_bd_net -net ctrl_0_o_record_data  [get_bd_pins ctrl_0/o_record_data] \
+  [get_bd_pins backend_0/i_record_data]
+  connect_bd_net -net ctrl_0_o_reset_cmd  [get_bd_pins ctrl_0/o_reset_cmd] \
+  [get_bd_pins backend_0/i_reset_cmd]
+  connect_bd_net -net ctrl_0_o_flush_cmd  [get_bd_pins ctrl_0/o_flush_cmd] \
+  [get_bd_pins backend_0/i_flush_cmd]
+  connect_bd_net -net backend_0_o_cmd_done  [get_bd_pins backend_0/o_cmd_done] \
+  [get_bd_pins ctrl_0/i_cmd_done]
+  connect_bd_net -net backend_0_o_status_code  [get_bd_pins backend_0/o_status_code] \
+  [get_bd_pins ctrl_0/i_status_code]
+  connect_bd_net -net backend_0_o_status_entry  [get_bd_pins backend_0/o_status_entry] \
+  [get_bd_pins ctrl_0/i_status_entry]
+  connect_bd_net -net backend_0_o_status_word  [get_bd_pins backend_0/o_status_word] \
+  [get_bd_pins ctrl_0/i_status_word]
+  connect_bd_net -net backend_0_o_status_addr  [get_bd_pins backend_0/o_status_addr] \
+  [get_bd_pins ctrl_0/i_status_addr]
+  connect_bd_net -net ctrl_0_o_reg_sel  [get_bd_pins ctrl_0/o_reg_sel] \
+  [get_bd_pins backend_0/i_reg_sel]
+  connect_bd_net -net backend_0_o_reg_tags  [get_bd_pins backend_0/o_reg_tags] \
+  [get_bd_pins ctrl_0/i_reg_tags]
   connect_bd_net -net ddr4_0_c0_ddr4_ui_clk  [get_bd_pins pl_ddr4_sodimm/c0_ddr4_ui_clk] \
   [get_bd_pins ddr4_ui_reset_266M/slowest_sync_clk] \
   [get_bd_pins axi_smc_ddr/aclk1]
@@ -1714,6 +1798,7 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   [get_bd_pins axi_smc_peripheral/aclk1] \
   [get_bd_pins backend_0/aclk] \
   [get_bd_pins drain_0/aclk] \
+  [get_bd_pins ctrl_0/aclk] \
   [get_bd_pins axi_smc_ddr/aclk]
   connect_bd_net -net zynq_ultra_ps_pl_pl_clk1  [get_bd_pins zynq_ultra_ps_pl/pl_clk1] \
   [get_bd_pins zynq_ultra_ps_pl/maxihpm0_lpd_aclk] \
@@ -1729,6 +1814,7 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   # Create address segments
   assign_bd_address -offset 0x80010000 -range 0x00001000 -target_address_space [get_bd_addr_spaces zynq_ultra_ps_pl/Data] [get_bd_addr_segs coresight_decoder/axi_interface_0/s_axi/reg0] -force
   assign_bd_address -offset 0x80020000 -range 0x00001000 -target_address_space [get_bd_addr_spaces zynq_ultra_ps_pl/Data] [get_bd_addr_segs coresight_decoder/decoder_stats_0/s_axi/reg0] -force
+  assign_bd_address -offset 0x80400000 -range 0x00400000 -target_address_space [get_bd_addr_spaces zynq_ultra_ps_pl/Data] [get_bd_addr_segs ctrl_0/s_axi/reg0] -force
   assign_bd_address -offset 0x000400000000 -range 0x000100000000 -target_address_space [get_bd_addr_spaces zynq_ultra_ps_pl/Data] [get_bd_addr_segs pl_ddr4_sodimm/C0_DDR4_MEMORY_MAP/C0_DDR4_ADDRESS_BLOCK] -force
   assign_bd_address -offset 0x000400000000 -range 0x000100000000 -target_address_space [get_bd_addr_spaces backend_0/m_annot] [get_bd_addr_segs pl_ddr4_sodimm/C0_DDR4_MEMORY_MAP/C0_DDR4_ADDRESS_BLOCK] -force
   assign_bd_address -offset 0x000400000000 -range 0x000100000000 -target_address_space [get_bd_addr_spaces backend_0/m_shadow] [get_bd_addr_segs pl_ddr4_sodimm/C0_DDR4_MEMORY_MAP/C0_DDR4_ADDRESS_BLOCK] -force

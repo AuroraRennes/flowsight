@@ -36,6 +36,7 @@ make PROJECT=flowsight impl      # implementation, produces .xsa/.bit/.bin
 | `bd/flowsight.tcl` | block design |
 | `constraints/flowsight/` | PL DDR4 SODIMM, asynchronous clock groups |
 | `ext/decode-sight/` | decoder submodule; `rtl.ext` lists the directories used (`rtl/coresight-trace-decoder`, `rtl/stats`) |
+| `rtl/flowsight/flowsight_ctrl.vhd` | the coprocessor's control block, the PS's AXI-Lite slave |
 | `rtl/flowsight/drain/` | the drains (`drain_seq.vhd`, `drain_pipe.vhd`, `drain_pkg.vhd`) |
 | `sim/` | testbenches: `sim/insight/` those checked against InSight's files in `sim/data/`, `sim/models/` the AXI memory model and its own testbench |
 | `scripts/` | vivgit submodule |
@@ -109,7 +110,8 @@ The hand cases are copied from their build directory by `sim/data/backend_cases.
 
 - **Zynq MPSoC:** trace over EMIO, 32-bit; `pl_clk0` (250 MHz) is the PL trace clock, the
   decoder's and the coprocessor's; `pl_clk1` (250 MHz) runs the peripheral port.
-  `M_AXI_HPM0_LPD` reaches the decoder's registers, `M_AXI_HPM0_FPD` the PL DDR4.
+  `M_AXI_HPM0_LPD` reaches the decoder's and the coprocessor's registers, `M_AXI_HPM0_FPD` the
+  PL DDR4; `pl_ps_irq0` takes the coprocessor's interrupt.
 - **`coresight_decoder`** (`pl_clk0`): frame generator, deformatter, demux, ETM and STM compactors
   and decoders, plus:
   - `axi_interface_0`: decoder control (soft reset, trace range) and error counters;
@@ -117,14 +119,17 @@ The hand cases are copied from their build directory by `sim/data/backend_cases.
 
   The decoder outputs are not consumed by anything else yet.
 - **Coprocessor** (`pl_clk0`): `drain_0` (`drain_pipe`) gives its items to `backend_0`
-  (`backend`), whose annotation and shadow masters share `axi_smc_ddr` with the PS. Their other
-  ports are not connected yet (tied to 0 by the block design).
+  (`backend`), whose annotation and shadow masters share `axi_smc_ddr` with the PS. `ctrl_0`
+  (`flowsight_ctrl`, register map in its header) configures both, loads their tables, resets them
+  and raises the interrupt. The event and send streams are not connected yet (tied to 0 by the
+  block design).
 - **PL DDR4** (4 GB SODIMM, 266 MHz UI clock): `axi_smc_ddr` crosses into its clock domain.
 
 | PS address | Peripheral |
 |---|---|
 | `0x8001_0000` | decoder `axi_interface` (4 KB), registers in `ext/decode-sight/rtl/README.md` |
 | `0x8002_0000` | `decoder_stats_lut` (4 KB), same README |
+| `0x8040_0000` | `flowsight_ctrl` (4 MB), registers and table windows in its header |
 | `0x4_0000_0000` | PL DDR4 (4 GB), at the same address for the back end's masters |
 
 ### History
