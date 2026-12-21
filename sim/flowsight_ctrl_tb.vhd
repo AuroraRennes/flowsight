@@ -49,6 +49,7 @@ architecture sim of flowsight_ctrl_tb is
     signal i_idle, i_too_large : std_logic := '0';
     signal o_annot_base, o_shadow_base, o_shadow_limit : std_logic_vector(39 downto 0);
     signal o_annot_words : std_logic_vector(25 downto 0);
+    signal o_trace_low, o_trace_high, o_trace_bias : std_logic_vector(63 downto 0);
     signal o_record_we   : std_logic;
     signal o_record_addr, o_record_data : std_logic_vector(31 downto 0);
     signal o_reset_cmd, o_flush_cmd : std_logic;
@@ -95,6 +96,7 @@ begin
             s_axi_rdata   => s.rdata, s_axi_rresp => s.rresp, s_axi_rvalid => s.rvalid,
             s_axi_rready  => m.rready,
             o_irq => o_irq, o_core_aresetn => o_core_aresetn, o_enable => o_enable,
+            o_trace_low => o_trace_low, o_trace_high => o_trace_high, o_trace_bias => o_trace_bias,
             o_rank_base => o_rank_base, o_rank_size => o_rank_size, o_entries => o_entries,
             o_table_we => o_table_we, o_table_sel => o_table_sel,
             o_table_addr => o_table_addr, o_table_data => o_table_data,
@@ -193,8 +195,8 @@ begin
 
         -- 1. After reset
         rd(16#000#);
-        assert d = x"46534301" report "1: ID" severity error;
-        for a in 0 to 16#4C# / 4 loop
+        assert d = x"46534302" report "1: ID" severity error;
+        for a in 0 to 16#64# / 4 loop
             if a /= 0 then
                 rd(4 * a);
                 assert d = x"00000000" report "1: register not 0 at " & integer'image(4 * a)
@@ -230,6 +232,12 @@ begin
         wr(16#044#, x"00000005");
         wr(16#048#, x"40000000");
         wr(16#04C#, x"00000005");
+        wr(16#050#, x"00400000");
+        wr(16#054#, x"0000AAAA");
+        wr(16#058#, x"00800000");
+        wr(16#05C#, x"0000BBBB");
+        wr(16#060#, x"12345678");
+        wr(16#064#, x"9ABCDEF0");
         wr(16#0C0#, x"FFFFFFC9");
         wr(16#100#, x"00000102");
         rd(16#004#); assert d = x"00000001" report "2: CTRL" severity error;
@@ -241,6 +249,12 @@ begin
         rd(16#038#); assert d = x"03FFFFFF" report "2: ANNOT_WORDS" severity error;
         rd(16#044#); assert d = x"00000005" report "2: SHADOW_BASE hi" severity error;
         rd(16#048#); assert d = x"40000000" report "2: SHADOW_LIMIT lo" severity error;
+        rd(16#050#); assert d = x"00400000" report "2: TRACE_LOW lo" severity error;
+        rd(16#054#); assert d = x"0000AAAA" report "2: TRACE_LOW hi" severity error;
+        rd(16#058#); assert d = x"00800000" report "2: TRACE_HIGH lo" severity error;
+        rd(16#05C#); assert d = x"0000BBBB" report "2: TRACE_HIGH hi" severity error;
+        rd(16#060#); assert d = x"12345678" report "2: TRACE_BIAS lo" severity error;
+        rd(16#064#); assert d = x"9ABCDEF0" report "2: TRACE_BIAS hi" severity error;
         rd(16#0C0#); assert d = x"00000009" report "2: REG_SEL" severity error;
         rd(16#0C4#); assert d = x"C0FFEE00" report "2: REG_TAGS" severity error;
         rd(16#100#); assert d = x"00000002" report "2: SKIP_COUNT" severity error;
@@ -250,6 +264,9 @@ begin
                and o_shadow_limit = x"0540000000" and o_reg_sel = "001001"
                and o_skip_count = x"02"
             report "2: ports" severity error;
+        assert o_trace_low = x"0000AAAA00400000" and o_trace_high = x"0000BBBB00800000"
+               and o_trace_bias = x"9ABCDEF012345678"
+            report "2: trace ports" severity error;
         wr(16#004#, x"00000000");
         assert o_enable = '0' report "2: ENABLE cleared" severity error;
 
@@ -402,8 +419,10 @@ begin
             axil_read(aclk, m, s, 16#0F0# + 16#1000# * a, d, r);
             assert r = AXIL_OKAY and d = x"00000000" report "7: unmapped read" severity error;
         end loop;
+        wr(16#068#, x"FFFFFFFF");
+        rd(16#068#); assert d = x"00000000" report "7: past TRACE_BIAS reads 0" severity error;
         rd(16#008#); assert d = x"00000000" report "7: CMD reads 0" severity error;
-        rd(16#000#); assert d = x"46534301" report "7: ID" severity error;
+        rd(16#000#); assert d = x"46534302" report "7: ID" severity error;
         rd(16#020#); assert d = x"00012345" report "7: ENTRIES untouched" severity error;
         assert table_writes = n and record_writes = 2 report "7: tables untouched"
             severity error;

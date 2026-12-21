@@ -18,6 +18,7 @@ use ieee.numeric_std.all;
 --   0x00_0024  RANK_BASE     RW    0x28 RANK_SIZE
 --   0x00_0030  ANNOT_BASE    RW    lo/hi, 0x38 ANNOT_WORDS
 --   0x00_0040  SHADOW_BASE   RW    lo/hi, 0x48 SHADOW_LIMIT lo/hi
+--   0x00_0050  TRACE_LOW     RW    lo/hi, 0x58 TRACE_HIGH lo/hi, 0x60 TRACE_BIAS lo/hi
 --   0x00_0080  REPORT_CODE   R     the first drain report, 0x84 REPORT_ADDR
 --   0x00_0090  FAIL_CODE     R     the back end's first failure, 0x94 FAIL_ENTRY, 0x98 FAIL_WORD,
 --                                  0xA0 FAIL_ADDR lo/hi (reading lo latches hi)
@@ -33,6 +34,7 @@ use ieee.numeric_std.all;
 --   o_irq                  level, IRQ_STATUS and IRQ_ENABLE share a bit
 --   o_core_aresetn         reset of the drain, the back end and their stats
 --   o_enable               CTRL.ENABLE, for the event path
+--   o_trace_*              the compactor's traced range [low, high) and load bias
 --   o_table_*, o_skip_*    the drain's table and skip ports
 --   o_record_*             the back end's record port
 --   o_reset_cmd ...        the back end's commands, i_cmd_done their end
@@ -71,6 +73,11 @@ entity flowsight_ctrl is
         o_irq          : out std_logic;
         o_core_aresetn : out std_logic;
         o_enable       : out std_logic;
+
+        -- Compactor
+        o_trace_low  : out std_logic_vector(63 downto 0);
+        o_trace_high : out std_logic_vector(63 downto 0);
+        o_trace_bias : out std_logic_vector(63 downto 0);
 
         -- Drain
         o_rank_base : out std_logic_vector(31 downto 0);
@@ -130,7 +137,7 @@ architecture rtl of flowsight_ctrl is
         "xilinx.com:signal:reset:1.0 o_core_aresetn RST";
     attribute X_INTERFACE_PARAMETER of o_core_aresetn : signal is "POLARITY ACTIVE_LOW";
 
-    constant ID : std_logic_vector(31 downto 0) := x"46534301";  -- "FSC", layout 1
+    constant ID : std_logic_vector(31 downto 0) := x"46534302";  -- "FSC", layout 2
 
     -- Register offsets in bytes
     constant R_ID           : natural := 16#000#;
@@ -149,6 +156,12 @@ architecture rtl of flowsight_ctrl is
     constant R_SHADOW_HI    : natural := 16#044#;
     constant R_LIMIT_LO     : natural := 16#048#;
     constant R_LIMIT_HI     : natural := 16#04C#;
+    constant R_LOW_LO       : natural := 16#050#;
+    constant R_LOW_HI       : natural := 16#054#;
+    constant R_HIGH_LO      : natural := 16#058#;
+    constant R_HIGH_HI      : natural := 16#05C#;
+    constant R_BIAS_LO      : natural := 16#060#;
+    constant R_BIAS_HI      : natural := 16#064#;
     constant R_REPORT_CODE  : natural := 16#080#;
     constant R_REPORT_ADDR  : natural := 16#084#;
     constant R_FAIL_CODE    : natural := 16#090#;
@@ -189,6 +202,9 @@ architecture rtl of flowsight_ctrl is
     signal annot_words  : std_logic_vector(25 downto 0);
     signal shadow_base  : std_logic_vector(39 downto 0);
     signal shadow_limit : std_logic_vector(39 downto 0);
+    signal trace_low    : std_logic_vector(63 downto 0);
+    signal trace_high   : std_logic_vector(63 downto 0);
+    signal trace_bias   : std_logic_vector(63 downto 0);
     signal reg_sel      : std_logic_vector(5 downto 0);
     signal skip_count   : std_logic_vector(7 downto 0);
     signal skip_lo      : word_array_t(0 to MAX_SKIPS - 1);
@@ -236,6 +252,9 @@ begin
     o_annot_words  <= annot_words;
     o_shadow_base  <= shadow_base;
     o_shadow_limit <= shadow_limit;
+    o_trace_low    <= trace_low;
+    o_trace_high   <= trace_high;
+    o_trace_bias   <= trace_bias;
     o_reg_sel      <= reg_sel;
 
     process(aclk)
@@ -304,6 +323,12 @@ begin
                             when R_SHADOW_HI   => shadow_base(39 downto 32) <= wdata_r(7 downto 0);
                             when R_LIMIT_LO    => shadow_limit(31 downto 0) <= wdata_r;
                             when R_LIMIT_HI    => shadow_limit(39 downto 32) <= wdata_r(7 downto 0);
+                            when R_LOW_LO      => trace_low(31 downto 0) <= wdata_r;
+                            when R_LOW_HI      => trace_low(63 downto 32) <= wdata_r;
+                            when R_HIGH_LO     => trace_high(31 downto 0) <= wdata_r;
+                            when R_HIGH_HI     => trace_high(63 downto 32) <= wdata_r;
+                            when R_BIAS_LO     => trace_bias(31 downto 0) <= wdata_r;
+                            when R_BIAS_HI     => trace_bias(63 downto 32) <= wdata_r;
                             when R_REG_SEL     => reg_sel <= wdata_r(5 downto 0);
                             when R_SKIP_COUNT  => skip_count <= wdata_r(7 downto 0);
                             when others =>
@@ -384,6 +409,12 @@ begin
                         when R_SHADOW_HI    => rdata(7 downto 0) <= shadow_base(39 downto 32);
                         when R_LIMIT_LO     => rdata <= shadow_limit(31 downto 0);
                         when R_LIMIT_HI     => rdata(7 downto 0) <= shadow_limit(39 downto 32);
+                        when R_LOW_LO       => rdata <= trace_low(31 downto 0);
+                        when R_LOW_HI       => rdata <= trace_low(63 downto 32);
+                        when R_HIGH_LO      => rdata <= trace_high(31 downto 0);
+                        when R_HIGH_HI      => rdata <= trace_high(63 downto 32);
+                        when R_BIAS_LO      => rdata <= trace_bias(31 downto 0);
+                        when R_BIAS_HI      => rdata <= trace_bias(63 downto 32);
                         when R_REPORT_CODE  => rdata(3 downto 0) <= report_code;
                         when R_REPORT_ADDR  => rdata <= report_addr;
                         when R_FAIL_CODE    => rdata(3 downto 0) <= i_status_code;
@@ -501,6 +532,9 @@ begin
                 annot_words  <= (others => '0');
                 shadow_base  <= (others => '0');
                 shadow_limit <= (others => '0');
+                trace_low    <= (others => '0');
+                trace_high   <= (others => '0');
+                trace_bias   <= (others => '0');
                 reg_sel      <= (others => '0');
                 skip_count   <= (others => '0');
                 skip_lo      <= (others => (others => '0'));
