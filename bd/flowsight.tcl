@@ -141,6 +141,7 @@ xilinx.com:ip:zynq_ultra_ps_e:3.5\
 xilinx.com:ip:proc_sys_reset:5.0\
 xilinx.com:ip:ddr4:2.2\
 xilinx.com:ip:smartconnect:1.0\
+xilinx.com:ip:axis_register_slice:1.1\
 "
 
    set list_ips_missing ""
@@ -1762,6 +1763,11 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
      return 1
    }
   
+  # Create instance: item_slice, and set properties
+  set item_slice [ create_bd_cell -type ip -vlnv xilinx.com:ip:axis_register_slice:1.1 item_slice ]
+  set_property CONFIG.REG_CONFIG {1} $item_slice
+
+
   # Create instance: axi_smc_ddr, and set properties
   set axi_smc_ddr [ create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 axi_smc_ddr ]
   set_property -dict [list \
@@ -1780,7 +1786,8 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   connect_bd_intf_net -intf_net backend_0_m_shadow [get_bd_intf_pins backend_0/m_shadow] [get_bd_intf_pins axi_smc_ddr/S01_AXI]
   connect_bd_intf_net -intf_net clk_300mhz [get_bd_intf_ports clk_300mhz] [get_bd_intf_pins pl_ddr4_sodimm/C0_SYS_CLK]
   connect_bd_intf_net -intf_net compactor_0_m_event [get_bd_intf_pins compactor_0/m_event] [get_bd_intf_pins drain_0/s_event]
-  connect_bd_intf_net -intf_net drain_0_m_item [get_bd_intf_pins drain_0/m_item] [get_bd_intf_pins backend_0/s_item]
+  connect_bd_intf_net -intf_net drain_0_m_item [get_bd_intf_pins drain_0/m_item] [get_bd_intf_pins item_slice/S_AXIS]
+  connect_bd_intf_net -intf_net item_slice_M_AXIS [get_bd_intf_pins item_slice/M_AXIS] [get_bd_intf_pins backend_0/s_item]
   connect_bd_intf_net -intf_net pl_ddr4_sodimm_C0_DDR4_ddr4_sdram [get_bd_intf_ports ddr4_sdram] [get_bd_intf_pins pl_ddr4_sodimm/C0_DDR4]
   connect_bd_intf_net -intf_net zynq_ultra_ps_pl_M_AXI_HPM0_FPD [get_bd_intf_pins zynq_ultra_ps_pl/M_AXI_HPM0_FPD] [get_bd_intf_pins axi_smc_ddr/S02_AXI]
   connect_bd_intf_net -intf_net zynq_ultra_ps_pl_M_AXI_HPM0_LPD [get_bd_intf_pins zynq_ultra_ps_pl/M_AXI_HPM0_LPD] [get_bd_intf_pins axi_smc_peripheral/S00_AXI]
@@ -1794,7 +1801,8 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   connect_bd_net -net ctrl_0_o_core_aresetn  [get_bd_pins ctrl_0/o_core_aresetn] \
   [get_bd_pins backend_0/aresetn] \
   [get_bd_pins drain_0/aresetn] \
-  [get_bd_pins compactor_0/aresetn]
+  [get_bd_pins compactor_0/aresetn] \
+  [get_bd_pins item_slice/aresetn]
   connect_bd_net -net ctrl_0_o_enable  [get_bd_pins ctrl_0/o_enable] \
   [get_bd_pins compactor_0/i_enable]
   connect_bd_net -net ctrl_0_o_trace_low  [get_bd_pins ctrl_0/o_trace_low] \
@@ -1950,6 +1958,7 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   [get_bd_pins drain_0/aclk] \
   [get_bd_pins ctrl_0/aclk] \
   [get_bd_pins compactor_0/aclk] \
+  [get_bd_pins item_slice/aclk] \
   [get_bd_pins axi_smc_ddr/aclk]
   connect_bd_net -net zynq_ultra_ps_pl_pl_clk1  [get_bd_pins zynq_ultra_ps_pl/pl_clk1] \
   [get_bd_pins zynq_ultra_ps_pl/maxihpm0_lpd_aclk] \

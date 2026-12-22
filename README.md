@@ -120,8 +120,8 @@ The hand cases are copied from their build directory by `sim/data/backend_cases.
 
   The ETM decoder's slots also go out of the hierarchy, to the compactor.
 - **Coprocessor** (`pl_clk0`): `compactor_0` (`compactor`) turns the decoder's slots into events
-  for `drain_0` (`drain_pipe`), which gives its items to `backend_0` (`backend`), whose annotation
-  and shadow masters share `axi_smc_ddr` with the PS. `ctrl_0` (`flowsight_ctrl`, register map in
+  for `drain_0` (`drain_pipe`), which gives its items to `backend_0` (`backend`) through a register
+  slice; the back end's annotation and shadow masters share `axi_smc_ddr` with the PS. `ctrl_0` (`flowsight_ctrl`, register map in
   its header) configures the three, loads the drain's and the back end's tables, resets them and
   raises the interrupt. The back end's send and syscall streams are not connected yet (tied to 0
   by the block design).
