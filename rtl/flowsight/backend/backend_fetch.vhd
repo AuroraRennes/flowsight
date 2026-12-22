@@ -135,6 +135,8 @@ architecture rtl of backend_fetch is
     signal clear_idx     : unsigned(INDEX_BITS - 1 downto 0) := (others => '0');
 
     signal j      : unsigned(31 downto 0) := (others => '0');  -- the entry
+    signal j_next : unsigned(31 downto 0) := (others => '0');  -- j + 1
+    signal at_end : std_logic;                                 -- j + 1 is past the table
     signal last   : unsigned(31 downto 0);                     -- the item's last entry
     signal sends  : std_logic_vector(5 downto 0);              -- entry j's send count
     signal count  : word_t;                                    -- entry j's word count
@@ -180,7 +182,7 @@ begin
     -- Records: port A takes the writes, ports A and B read j and j + 1
     rec_addr_a <= record_addr(REC_BITS - 1 downto 0) when i_record_we = '1'
                   else j(REC_BITS - 1 downto 0);
-    rec_addr_b <= j(REC_BITS - 1 downto 0) + 1;
+    rec_addr_b <= j_next(REC_BITS - 1 downto 0);
 
     record_a : process(aclk)
     begin
@@ -258,7 +260,7 @@ begin
     o_annot_misses <= std_logic_vector(misses);
 
     fsm : process(aclk)
-        variable first : unsigned(32 downto 0);
+        variable first, second : unsigned(32 downto 0);
         variable start, stop : word_t;
 
         procedure fail(code : std_logic_vector(3 downto 0)) is
@@ -273,8 +275,9 @@ begin
             if j = last then
                 state <= F_IDLE;
             else
-                j     <= j + 1;
-                state <= F_ENTRY;
+                j      <= j_next;
+                j_next <= j_next + 1;
+                state  <= F_ENTRY;
             end if;
         end procedure;
     begin
@@ -301,16 +304,23 @@ begin
                         clear_cmd     <= '1';
                         state         <= F_CLEAR;
                     elsif take_item = '1' then
-                        first := resize(unsigned(s_item_tdata(127 downto 96)), 33)
-                                 + unsigned'(0 => s_item_tdata(0));
-                        j    <= first(31 downto 0);
-                        last <= unsigned(s_item_tdata(95 downto 64));
+                        first  := resize(unsigned(s_item_tdata(127 downto 96)), 33)
+                                  + unsigned'(0 => s_item_tdata(0));
+                        second := resize(unsigned(s_item_tdata(127 downto 96)), 33)
+                                  + unsigned'(s_item_tdata(0) & not s_item_tdata(0));
+                        j      <= first(31 downto 0);
+                        j_next <= second(31 downto 0);
+                        last   <= unsigned(s_item_tdata(95 downto 64));
                         if first <= unsigned(s_item_tdata(95 downto 64)) then
                             state <= F_ENTRY;
                         end if;
                     end if;
 
                 when F_ENTRY =>
+                    at_end <= '0';
+                    if j_next >= entries or j_next >= MAX_ENTRIES then
+                        at_end <= '1';
+                    end if;
                     if j >= entries or j >= MAX_ENTRIES then
                         fail(FAIL_UNKNOWN);
                     else
@@ -319,7 +329,7 @@ begin
 
                 when F_RECORD =>
                     start := unsigned(rec_a(25 downto 0));
-                    if j + 1 >= entries or j + 1 >= MAX_ENTRIES then
+                    if at_end = '1' then
                         stop := annot_words;
                     else
                         stop := unsigned(rec_b(25 downto 0));
