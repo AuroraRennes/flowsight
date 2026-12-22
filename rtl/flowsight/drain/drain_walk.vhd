@@ -453,6 +453,13 @@ architecture rtl of drain_walk is
     signal entries    : unsigned(31 downto 0);
     signal skip_count : natural range 0 to 255;
 
+    -- Each target's tests, registered from it: ready before its lookup's answer (at least 3
+    -- cycles after the request, made as the target is set or after)
+    signal target_skip : std_logic_vector(WALKERS - 1 downto 0);  -- in an untracked range
+    signal target_out  : std_logic_vector(WALKERS - 1 downto 0);  -- OUTSIDE
+    signal go_skip     : std_logic;                               -- the same for the unit's
+    signal go_out      : std_logic;
+
     function in_skips(addr : unsigned(31 downto 0); lo, hi : addr_array_t; count : natural)
         return boolean is
     begin
@@ -658,6 +665,20 @@ begin
     -- walker: one event's atoms at a time
 
     walk : for w in 0 to WALKERS - 1 generate
+        target_tests : process(aclk)
+        begin
+            if rising_edge(aclk) then
+                target_skip(w) <= '0';
+                if in_skips(wk(w).target, skip_lo, skip_hi, skip_count) then
+                    target_skip(w) <= '1';
+                end if;
+                target_out(w) <= '0';
+                if wk(w).target = unsigned(OUTSIDE) then
+                    target_out(w) <= '1';
+                end if;
+            end if;
+        end process;
+
         walker : process(aclk)
             variable r, v     : walker_t;  -- the walker now, and next
             variable got_rank : boolean;
@@ -788,12 +809,12 @@ begin
 
                         when S_GO =>  -- started early: the branch target's lookup
                             if got_rank then
-                                if r.target = unsigned(OUTSIDE) then
+                                if target_out(w) = '1' then
                                     report_lost(REPORT_LEFT_RANGE, r.target);
                                     v.where := SPOT_NONE;
                                 elsif rank_m_ok = '1' then
                                     v.where := spot_at(rank_m_entry);
-                                elsif in_skips(r.target, skip_lo, skip_hi, skip_count) then
+                                elsif target_skip(w) = '1' then
                                     v.where := spot_untracked(r.target);
                                 else
                                     report_lost(REPORT_NOT_A_BLOCK, r.target);
@@ -912,6 +933,20 @@ begin
                 and (tok_where.owed = '1' or tok_where.resolved = '1')
                 and tok_where.addr /= holder.target)
         report "drain_walk: the token owes another target than the early start's" severity failure;
+
+    go_tests : process(aclk)
+    begin
+        if rising_edge(aclk) then
+            go_skip <= '0';
+            if in_skips(u.go_target, skip_lo, skip_hi, skip_count) then
+                go_skip <= '1';
+            end if;
+            go_out <= '0';
+            if u.go_target = unsigned(OUTSIDE) then
+                go_out <= '1';
+            end if;
+        end if;
+    end process;
 
     token : process(aclk)
         variable r, v     : unit_t;
@@ -1064,12 +1099,12 @@ begin
 
                     when U_GO =>
                         if got_rank then
-                            if r.go_target = unsigned(OUTSIDE) then
+                            if go_out = '1' then
                                 report_lost(REPORT_LEFT_RANGE, r.go_target);
                                 where := SPOT_NONE;
                             elsif rank_m_ok = '1' then
                                 where := spot_at(rank_m_entry);
-                            elsif in_skips(r.go_target, skip_lo, skip_hi, skip_count) then
+                            elsif go_skip = '1' then
                                 where := spot_untracked(r.go_target);
                             else
                                 report_lost(REPORT_NOT_A_BLOCK, r.go_target);
