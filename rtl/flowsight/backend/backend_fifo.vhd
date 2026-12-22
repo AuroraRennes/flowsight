@@ -44,12 +44,11 @@ architecture rtl of backend_fifo is
     signal wr_ptr, rd_ptr : natural range 0 to DEPTH - 1;
     signal count          : natural range 0 to DEPTH;    -- slots in the memory
     signal out_valid      : std_logic;
-    signal full           : std_logic;
+    signal full           : std_logic;                   -- count = DEPTH, from a register
     signal load           : std_logic;                   -- the output register takes the next slot
 
 begin
 
-    full    <= '1' when count = DEPTH else '0';
     o_full  <= full;
     o_valid <= out_valid;
     load    <= '1' when count /= 0 and (out_valid = '0' or i_pop = '1') else '0';
@@ -82,6 +81,7 @@ begin
                 wr_ptr    <= 0;
                 rd_ptr    <= 0;
                 count     <= 0;
+                full      <= '0';
                 out_valid <= '0';
             else
                 if pushed then
@@ -92,8 +92,12 @@ begin
                 end if;
                 if pushed and not loaded then
                     count <= count + 1;
+                    if count = DEPTH - 1 then
+                        full <= '1';
+                    end if;
                 elsif loaded and not pushed then
                     count <= count - 1;
+                    full  <= '0';
                 end if;
                 if loaded then
                     out_valid <= '1';
