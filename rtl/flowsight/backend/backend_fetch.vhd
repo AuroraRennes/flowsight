@@ -140,7 +140,7 @@ architecture rtl of backend_fetch is
     signal count  : word_t;                                    -- entry j's word count
     signal cur    : word_t := (others => '0');                 -- the next word to push
     signal stop_w : word_t;                                    -- the end of entry j's words
-    signal ar_sent : std_logic;                                -- the miss's read was accepted
+    signal ar_sent : std_logic;                                -- the miss's read is pending
 
     signal fail_code : std_logic_vector(3 downto 0);
 
@@ -213,7 +213,7 @@ begin
     tag_we  <= '1' when state = F_CLEAR or line_we = '1' else '0';
     tag_idx <= clear_idx when state = F_CLEAR else index_of(cur);
     tag_new <= '1' & tag_of(cur) when state = F_MISS else (others => '0');
-    line_we <= '1' when state = F_MISS and ar_sent = '1' and m_annot_rvalid = '1'
+    line_we <= '1' when ar_sent = '1' and m_annot_rvalid = '1'
                         and m_annot_rresp(1) = '0' else '0';
 
     cache_tags : process(aclk)
@@ -245,7 +245,7 @@ begin
     m_annot_arlen   <= (others => '0');  -- one 64-byte beat
     m_annot_arsize  <= "110";
     m_annot_arvalid <= '1' when state = F_MISS and ar_sent = '0' else '0';
-    m_annot_rready  <= '1' when state = F_MISS and ar_sent = '1' else '0';
+    m_annot_rready  <= ar_sent;  -- from a register: it enables the interconnect's data path
 
     o_slot_push <= '1' when push_word = '1'
                             or (state = F_HEADER and i_slot_full = '0')
@@ -359,6 +359,7 @@ begin
                     if ar_sent = '0' then
                         ar_sent <= m_annot_arready;
                     elsif m_annot_rvalid = '1' then
+                        ar_sent <= '0';
                         if m_annot_rresp(1) = '1' then
                             fail(FAIL_BUS);
                         else
