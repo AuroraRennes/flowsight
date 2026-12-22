@@ -112,6 +112,9 @@ CASES = {
             Event(Kind.OVERFLOW),
             branch("NNE", LOOP),  # untracked atoms until a target
             branch("E", G),
+            at(F),
+            branch("E", OUTSIDE),
+            branch("E", F),  # started early at a target outside the traced range
         ],
     ),
     "drain_redo": (
@@ -129,6 +132,10 @@ CASES = {
             at(0x10000),
             branch("E", F),
             branch("E", LOOP),
+            # an early start in an untracked range holds too
+            at(F),
+            branch("E", 0x10004),
+            branch("E", F),
         ],
     ),
     "drain_sends": (
