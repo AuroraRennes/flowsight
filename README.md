@@ -129,7 +129,7 @@ The hand cases are copied from their build directory by `sim/data/backend_cases.
 
 | PS address | Peripheral |
 |---|---|
-| `0x8001_0000` | decoder `axi_interface` (4 KB), registers in `ext/decode-sight/rtl/README.md` |
+| `0x8001_0000` | decoder `axi_interface_0` (4 KB), registers in `ext/decode-sight/rtl/README.md` |
 | `0x8002_0000` | `decoder_stats_lut` (4 KB), same README |
 | `0x8040_0000` | `flowsight_ctrl` (4 MB), registers and table windows in its header |
 | `0x4_0000_0000` | PL DDR4 (4 GB), at the same address for the back end's masters |

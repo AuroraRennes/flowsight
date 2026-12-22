@@ -46,7 +46,7 @@ if { [string first $scripts_vivado_version $current_vivado_version] == -1 } {
 
 # The design that will be created by this Tcl script contains the following 
 # module references:
-# backend, drain_pipe, flowsight_ctrl, compactor, etm_decoder, byte_stream_demux, frame_generator, byte_stream_compactor, stm_decoder, byte_stream_compactor, frame_deformatter, axi_interface, decoder_stats_lut
+# backend, drain_pipe, flowsight_ctrl, compactor, etm_decoder, byte_stream_demux, frame_generator, byte_stream_compactor, stm_decoder, byte_stream_compactor, frame_deformatter, decoder_axi_interface, decoder_stats_lut
 
 # Please add the sources of those modules before sourcing this Tcl script.
 
@@ -177,7 +177,7 @@ byte_stream_compactor\
 stm_decoder\
 byte_stream_compactor\
 frame_deformatter\
-axi_interface\
+decoder_axi_interface\
 decoder_stats_lut\
 "
 
@@ -359,7 +359,7 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
    }
   
   # Create instance: axi_interface_0, and set properties
-  set block_name axi_interface
+  set block_name decoder_axi_interface
   set block_cell_name axi_interface_0
   if { [catch {set axi_interface_0 [create_bd_cell -type module -reference $block_name $block_cell_name] } errmsg] } {
      catch {common::send_gid_msg -ssname BD::TCL -id 2095 -severity "ERROR" "Unable to add referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
