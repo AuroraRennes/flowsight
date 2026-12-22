@@ -37,6 +37,7 @@ make PROJECT=flowsight impl      # implementation, produces .xsa/.bit/.bin
 | `constraints/flowsight/` | PL DDR4 SODIMM, asynchronous clock groups |
 | `ext/decode-sight/` | decoder submodule; `rtl.ext` lists the directories used (`rtl/coresight-trace-decoder`, `rtl/stats`) |
 | `rtl/flowsight/flowsight_ctrl.vhd` | the coprocessor's control block, the PS's AXI-Lite slave |
+| `rtl/flowsight/compactor/` | the event compactor: decoder slots to drain events (`compactor.vhd`) |
 | `rtl/flowsight/drain/` | the drains (`drain_seq.vhd`, `drain_pipe.vhd`, `drain_pkg.vhd`) |
 | `sim/` | testbenches: `sim/insight/` those checked against InSight's files in `sim/data/`, `sim/models/` the AXI memory model and its own testbench |
 | `scripts/` | vivgit submodule |
@@ -117,12 +118,13 @@ The hand cases are copied from their build directory by `sim/data/backend_cases.
   - `axi_interface_0`: decoder control (soft reset, trace range) and error counters;
   - `decoder_stats_0`: packet/atom statistics, fed by the ETM decoder outputs.
 
-  The decoder outputs are not consumed by anything else yet.
-- **Coprocessor** (`pl_clk0`): `drain_0` (`drain_pipe`) gives its items to `backend_0`
-  (`backend`), whose annotation and shadow masters share `axi_smc_ddr` with the PS. `ctrl_0`
-  (`flowsight_ctrl`, register map in its header) configures both, loads their tables, resets them
-  and raises the interrupt. The event and send streams are not connected yet (tied to 0 by the
-  block design).
+  The ETM decoder's slots also go out of the hierarchy, to the compactor.
+- **Coprocessor** (`pl_clk0`): `compactor_0` (`compactor`) turns the decoder's slots into events
+  for `drain_0` (`drain_pipe`), which gives its items to `backend_0` (`backend`), whose annotation
+  and shadow masters share `axi_smc_ddr` with the PS. `ctrl_0` (`flowsight_ctrl`, register map in
+  its header) configures the three, loads the drain's and the back end's tables, resets them and
+  raises the interrupt. The back end's send and syscall streams are not connected yet (tied to 0
+  by the block design).
 - **PL DDR4** (4 GB SODIMM, 266 MHz UI clock): `axi_smc_ddr` crosses into its clock domain.
 
 | PS address | Peripheral |

@@ -46,7 +46,7 @@ if { [string first $scripts_vivado_version $current_vivado_version] == -1 } {
 
 # The design that will be created by this Tcl script contains the following 
 # module references:
-# backend, drain_pipe, flowsight_ctrl, etm_decoder, byte_stream_demux, frame_generator, byte_stream_compactor, stm_decoder, byte_stream_compactor, frame_deformatter, axi_interface, decoder_stats_lut
+# backend, drain_pipe, flowsight_ctrl, compactor, etm_decoder, byte_stream_demux, frame_generator, byte_stream_compactor, stm_decoder, byte_stream_compactor, frame_deformatter, axi_interface, decoder_stats_lut
 
 # Please add the sources of those modules before sourcing this Tcl script.
 
@@ -169,6 +169,7 @@ if { $bCheckModules == 1 } {
 backend\
 drain_pipe\
 flowsight_ctrl\
+compactor\
 etm_decoder\
 byte_stream_demux\
 frame_generator\
@@ -250,6 +251,35 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
   create_bd_pin -dir I -type clk aclk
   create_bd_pin -dir I -from 31 -to 0 i_data
   create_bd_pin -dir I -type rst aresetn
+  create_bd_pin -dir O o_atom_valid0
+  create_bd_pin -dir O o_exception_valid0
+  create_bd_pin -dir O o_address_valid0
+  create_bd_pin -dir O -from 63 -to 0 o_address_reg_0_0
+  create_bd_pin -dir O -from 23 -to 0 o_atom_elements0
+  create_bd_pin -dir O -from 4 -to 0 o_atom_nb0
+  create_bd_pin -dir O -from 4 -to 0 o_exception_type0
+  create_bd_pin -dir O o_atom_valid1
+  create_bd_pin -dir O o_exception_valid1
+  create_bd_pin -dir O o_address_valid1
+  create_bd_pin -dir O -from 63 -to 0 o_address_reg_0_1
+  create_bd_pin -dir O -from 23 -to 0 o_atom_elements1
+  create_bd_pin -dir O -from 4 -to 0 o_atom_nb1
+  create_bd_pin -dir O -from 4 -to 0 o_exception_type1
+  create_bd_pin -dir O o_atom_valid2
+  create_bd_pin -dir O o_exception_valid2
+  create_bd_pin -dir O o_address_valid2
+  create_bd_pin -dir O -from 63 -to 0 o_address_reg_0_2
+  create_bd_pin -dir O -from 23 -to 0 o_atom_elements2
+  create_bd_pin -dir O -from 4 -to 0 o_atom_nb2
+  create_bd_pin -dir O -from 4 -to 0 o_exception_type2
+  create_bd_pin -dir O o_atom_valid3
+  create_bd_pin -dir O o_exception_valid3
+  create_bd_pin -dir O o_address_valid3
+  create_bd_pin -dir O -from 63 -to 0 o_address_reg_0_3
+  create_bd_pin -dir O -from 23 -to 0 o_atom_elements3
+  create_bd_pin -dir O -from 4 -to 0 o_atom_nb3
+  create_bd_pin -dir O -from 4 -to 0 o_exception_type3
+  create_bd_pin -dir O -from 2 -to 0 o_overflow_count
 
   # Create instance: etm_decoder_0, and set properties
   set block_name etm_decoder
@@ -385,39 +415,80 @@ proc create_hier_cell_coresight_decoder { parentCell nameHier } {
   connect_bd_net -net byte_stream_demux_0_o_keeps  [get_bd_pins byte_stream_demux_0/o_keeps] \
   [get_bd_pins byte_stream_compactor_stm/i_keep]
   connect_bd_net -net etm_decoder_0_o_address_reg_0_0  [get_bd_pins etm_decoder_0/o_address_reg_0_0] \
-  [get_bd_pins decoder_stats_0/i_address_reg_0_0]
+  [get_bd_pins decoder_stats_0/i_address_reg_0_0] \
+  [get_bd_pins o_address_reg_0_0]
   connect_bd_net -net etm_decoder_0_o_address_reg_0_1  [get_bd_pins etm_decoder_0/o_address_reg_0_1] \
-  [get_bd_pins decoder_stats_0/i_address_reg_0_1]
+  [get_bd_pins decoder_stats_0/i_address_reg_0_1] \
+  [get_bd_pins o_address_reg_0_1]
   connect_bd_net -net etm_decoder_0_o_address_reg_0_2  [get_bd_pins etm_decoder_0/o_address_reg_0_2] \
-  [get_bd_pins decoder_stats_0/i_address_reg_0_2]
+  [get_bd_pins decoder_stats_0/i_address_reg_0_2] \
+  [get_bd_pins o_address_reg_0_2]
   connect_bd_net -net etm_decoder_0_o_address_reg_0_3  [get_bd_pins etm_decoder_0/o_address_reg_0_3] \
-  [get_bd_pins decoder_stats_0/i_address_reg_0_3]
+  [get_bd_pins decoder_stats_0/i_address_reg_0_3] \
+  [get_bd_pins o_address_reg_0_3]
   connect_bd_net -net etm_decoder_0_o_atom_elements0  [get_bd_pins etm_decoder_0/o_atom_elements0] \
-  [get_bd_pins decoder_stats_0/i_atom_elements0]
+  [get_bd_pins decoder_stats_0/i_atom_elements0] \
+  [get_bd_pins o_atom_elements0]
   connect_bd_net -net etm_decoder_0_o_atom_elements1  [get_bd_pins etm_decoder_0/o_atom_elements1] \
-  [get_bd_pins decoder_stats_0/i_atom_elements1]
+  [get_bd_pins decoder_stats_0/i_atom_elements1] \
+  [get_bd_pins o_atom_elements1]
   connect_bd_net -net etm_decoder_0_o_atom_elements2  [get_bd_pins etm_decoder_0/o_atom_elements2] \
-  [get_bd_pins decoder_stats_0/i_atom_elements2]
+  [get_bd_pins decoder_stats_0/i_atom_elements2] \
+  [get_bd_pins o_atom_elements2]
   connect_bd_net -net etm_decoder_0_o_atom_elements3  [get_bd_pins etm_decoder_0/o_atom_elements3] \
-  [get_bd_pins decoder_stats_0/i_atom_elements3]
+  [get_bd_pins decoder_stats_0/i_atom_elements3] \
+  [get_bd_pins o_atom_elements3]
   connect_bd_net -net etm_decoder_0_o_atom_nb0  [get_bd_pins etm_decoder_0/o_atom_nb0] \
-  [get_bd_pins decoder_stats_0/i_atom_nb0]
+  [get_bd_pins decoder_stats_0/i_atom_nb0] \
+  [get_bd_pins o_atom_nb0]
   connect_bd_net -net etm_decoder_0_o_atom_nb1  [get_bd_pins etm_decoder_0/o_atom_nb1] \
-  [get_bd_pins decoder_stats_0/i_atom_nb1]
+  [get_bd_pins decoder_stats_0/i_atom_nb1] \
+  [get_bd_pins o_atom_nb1]
   connect_bd_net -net etm_decoder_0_o_atom_nb2  [get_bd_pins etm_decoder_0/o_atom_nb2] \
-  [get_bd_pins decoder_stats_0/i_atom_nb2]
+  [get_bd_pins decoder_stats_0/i_atom_nb2] \
+  [get_bd_pins o_atom_nb2]
   connect_bd_net -net etm_decoder_0_o_atom_nb3  [get_bd_pins etm_decoder_0/o_atom_nb3] \
-  [get_bd_pins decoder_stats_0/i_atom_nb3]
+  [get_bd_pins decoder_stats_0/i_atom_nb3] \
+  [get_bd_pins o_atom_nb3]
   connect_bd_net -net etm_decoder_0_o_atom_valid0  [get_bd_pins etm_decoder_0/o_atom_valid0] \
-  [get_bd_pins decoder_stats_0/i_atom_valid0]
+  [get_bd_pins decoder_stats_0/i_atom_valid0] \
+  [get_bd_pins o_atom_valid0]
   connect_bd_net -net etm_decoder_0_o_atom_valid1  [get_bd_pins etm_decoder_0/o_atom_valid1] \
-  [get_bd_pins decoder_stats_0/i_atom_valid1]
+  [get_bd_pins decoder_stats_0/i_atom_valid1] \
+  [get_bd_pins o_atom_valid1]
   connect_bd_net -net etm_decoder_0_o_atom_valid2  [get_bd_pins etm_decoder_0/o_atom_valid2] \
-  [get_bd_pins decoder_stats_0/i_atom_valid2]
+  [get_bd_pins decoder_stats_0/i_atom_valid2] \
+  [get_bd_pins o_atom_valid2]
   connect_bd_net -net etm_decoder_0_o_atom_valid3  [get_bd_pins etm_decoder_0/o_atom_valid3] \
-  [get_bd_pins decoder_stats_0/i_atom_valid3]
+  [get_bd_pins decoder_stats_0/i_atom_valid3] \
+  [get_bd_pins o_atom_valid3]
+  connect_bd_net -net etm_decoder_0_o_address_valid0  [get_bd_pins etm_decoder_0/o_address_valid0] \
+  [get_bd_pins o_address_valid0]
+  connect_bd_net -net etm_decoder_0_o_exception_type0  [get_bd_pins etm_decoder_0/o_exception_type0] \
+  [get_bd_pins o_exception_type0]
+  connect_bd_net -net etm_decoder_0_o_exception_valid0  [get_bd_pins etm_decoder_0/o_exception_valid0] \
+  [get_bd_pins o_exception_valid0]
+  connect_bd_net -net etm_decoder_0_o_address_valid1  [get_bd_pins etm_decoder_0/o_address_valid1] \
+  [get_bd_pins o_address_valid1]
+  connect_bd_net -net etm_decoder_0_o_exception_type1  [get_bd_pins etm_decoder_0/o_exception_type1] \
+  [get_bd_pins o_exception_type1]
+  connect_bd_net -net etm_decoder_0_o_exception_valid1  [get_bd_pins etm_decoder_0/o_exception_valid1] \
+  [get_bd_pins o_exception_valid1]
+  connect_bd_net -net etm_decoder_0_o_address_valid2  [get_bd_pins etm_decoder_0/o_address_valid2] \
+  [get_bd_pins o_address_valid2]
+  connect_bd_net -net etm_decoder_0_o_exception_type2  [get_bd_pins etm_decoder_0/o_exception_type2] \
+  [get_bd_pins o_exception_type2]
+  connect_bd_net -net etm_decoder_0_o_exception_valid2  [get_bd_pins etm_decoder_0/o_exception_valid2] \
+  [get_bd_pins o_exception_valid2]
+  connect_bd_net -net etm_decoder_0_o_address_valid3  [get_bd_pins etm_decoder_0/o_address_valid3] \
+  [get_bd_pins o_address_valid3]
+  connect_bd_net -net etm_decoder_0_o_exception_type3  [get_bd_pins etm_decoder_0/o_exception_type3] \
+  [get_bd_pins o_exception_type3]
+  connect_bd_net -net etm_decoder_0_o_exception_valid3  [get_bd_pins etm_decoder_0/o_exception_valid3] \
+  [get_bd_pins o_exception_valid3]
   connect_bd_net -net etm_decoder_0_o_overflow_count  [get_bd_pins etm_decoder_0/o_overflow_count] \
-  [get_bd_pins axi_interface_0/i_overflow_count]
+  [get_bd_pins axi_interface_0/i_overflow_count] \
+  [get_bd_pins o_overflow_count]
   connect_bd_net -net frame_deformatter_0_o_bytestream_gen_error  [get_bd_pins frame_deformatter_0/o_bytestream_gen_error] \
   [get_bd_pins axi_interface_0/i_bytestream_gen_error]
   connect_bd_net -net frame_deformatter_0_o_data  [get_bd_pins frame_deformatter_0/o_data] \
@@ -1680,6 +1751,17 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
      return 1
    }
   
+  # Create instance: compactor_0, and set properties
+  set block_name compactor
+  set block_cell_name compactor_0
+  if { [catch {set compactor_0 [create_bd_cell -type module -reference $block_name $block_cell_name] } errmsg] } {
+     catch {common::send_gid_msg -ssname BD::TCL -id 2095 -severity "ERROR" "Unable to add referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
+     return 1
+   } elseif { $compactor_0 eq "" } {
+     catch {common::send_gid_msg -ssname BD::TCL -id 2096 -severity "ERROR" "Unable to referenced block <$block_name>. Please add the files for ${block_name}'s definition into the project."}
+     return 1
+   }
+  
   # Create instance: axi_smc_ddr, and set properties
   set axi_smc_ddr [ create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:1.0 axi_smc_ddr ]
   set_property -dict [list \
@@ -1697,6 +1779,7 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   connect_bd_intf_net -intf_net backend_0_m_annot [get_bd_intf_pins backend_0/m_annot] [get_bd_intf_pins axi_smc_ddr/S00_AXI]
   connect_bd_intf_net -intf_net backend_0_m_shadow [get_bd_intf_pins backend_0/m_shadow] [get_bd_intf_pins axi_smc_ddr/S01_AXI]
   connect_bd_intf_net -intf_net clk_300mhz [get_bd_intf_ports clk_300mhz] [get_bd_intf_pins pl_ddr4_sodimm/C0_SYS_CLK]
+  connect_bd_intf_net -intf_net compactor_0_m_event [get_bd_intf_pins compactor_0/m_event] [get_bd_intf_pins drain_0/s_event]
   connect_bd_intf_net -intf_net drain_0_m_item [get_bd_intf_pins drain_0/m_item] [get_bd_intf_pins backend_0/s_item]
   connect_bd_intf_net -intf_net pl_ddr4_sodimm_C0_DDR4_ddr4_sdram [get_bd_intf_ports ddr4_sdram] [get_bd_intf_pins pl_ddr4_sodimm/C0_DDR4]
   connect_bd_intf_net -intf_net zynq_ultra_ps_pl_M_AXI_HPM0_FPD [get_bd_intf_pins zynq_ultra_ps_pl/M_AXI_HPM0_FPD] [get_bd_intf_pins axi_smc_ddr/S02_AXI]
@@ -1710,7 +1793,74 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   [get_bd_pins ctrl_0/aresetn]
   connect_bd_net -net ctrl_0_o_core_aresetn  [get_bd_pins ctrl_0/o_core_aresetn] \
   [get_bd_pins backend_0/aresetn] \
-  [get_bd_pins drain_0/aresetn]
+  [get_bd_pins drain_0/aresetn] \
+  [get_bd_pins compactor_0/aresetn]
+  connect_bd_net -net ctrl_0_o_enable  [get_bd_pins ctrl_0/o_enable] \
+  [get_bd_pins compactor_0/i_enable]
+  connect_bd_net -net ctrl_0_o_trace_low  [get_bd_pins ctrl_0/o_trace_low] \
+  [get_bd_pins compactor_0/i_trace_low]
+  connect_bd_net -net ctrl_0_o_trace_high  [get_bd_pins ctrl_0/o_trace_high] \
+  [get_bd_pins compactor_0/i_trace_high]
+  connect_bd_net -net ctrl_0_o_trace_bias  [get_bd_pins ctrl_0/o_trace_bias] \
+  [get_bd_pins compactor_0/i_trace_bias]
+  connect_bd_net -net coresight_decoder_o_atom_valid0  [get_bd_pins coresight_decoder/o_atom_valid0] \
+  [get_bd_pins compactor_0/i_atom_valid0]
+  connect_bd_net -net coresight_decoder_o_exception_valid0  [get_bd_pins coresight_decoder/o_exception_valid0] \
+  [get_bd_pins compactor_0/i_exception_valid0]
+  connect_bd_net -net coresight_decoder_o_address_valid0  [get_bd_pins coresight_decoder/o_address_valid0] \
+  [get_bd_pins compactor_0/i_address_valid0]
+  connect_bd_net -net coresight_decoder_o_address_reg_0_0  [get_bd_pins coresight_decoder/o_address_reg_0_0] \
+  [get_bd_pins compactor_0/i_address_reg_0_0]
+  connect_bd_net -net coresight_decoder_o_atom_elements0  [get_bd_pins coresight_decoder/o_atom_elements0] \
+  [get_bd_pins compactor_0/i_atom_elements0]
+  connect_bd_net -net coresight_decoder_o_atom_nb0  [get_bd_pins coresight_decoder/o_atom_nb0] \
+  [get_bd_pins compactor_0/i_atom_nb0]
+  connect_bd_net -net coresight_decoder_o_exception_type0  [get_bd_pins coresight_decoder/o_exception_type0] \
+  [get_bd_pins compactor_0/i_exception_type0]
+  connect_bd_net -net coresight_decoder_o_atom_valid1  [get_bd_pins coresight_decoder/o_atom_valid1] \
+  [get_bd_pins compactor_0/i_atom_valid1]
+  connect_bd_net -net coresight_decoder_o_exception_valid1  [get_bd_pins coresight_decoder/o_exception_valid1] \
+  [get_bd_pins compactor_0/i_exception_valid1]
+  connect_bd_net -net coresight_decoder_o_address_valid1  [get_bd_pins coresight_decoder/o_address_valid1] \
+  [get_bd_pins compactor_0/i_address_valid1]
+  connect_bd_net -net coresight_decoder_o_address_reg_0_1  [get_bd_pins coresight_decoder/o_address_reg_0_1] \
+  [get_bd_pins compactor_0/i_address_reg_0_1]
+  connect_bd_net -net coresight_decoder_o_atom_elements1  [get_bd_pins coresight_decoder/o_atom_elements1] \
+  [get_bd_pins compactor_0/i_atom_elements1]
+  connect_bd_net -net coresight_decoder_o_atom_nb1  [get_bd_pins coresight_decoder/o_atom_nb1] \
+  [get_bd_pins compactor_0/i_atom_nb1]
+  connect_bd_net -net coresight_decoder_o_exception_type1  [get_bd_pins coresight_decoder/o_exception_type1] \
+  [get_bd_pins compactor_0/i_exception_type1]
+  connect_bd_net -net coresight_decoder_o_atom_valid2  [get_bd_pins coresight_decoder/o_atom_valid2] \
+  [get_bd_pins compactor_0/i_atom_valid2]
+  connect_bd_net -net coresight_decoder_o_exception_valid2  [get_bd_pins coresight_decoder/o_exception_valid2] \
+  [get_bd_pins compactor_0/i_exception_valid2]
+  connect_bd_net -net coresight_decoder_o_address_valid2  [get_bd_pins coresight_decoder/o_address_valid2] \
+  [get_bd_pins compactor_0/i_address_valid2]
+  connect_bd_net -net coresight_decoder_o_address_reg_0_2  [get_bd_pins coresight_decoder/o_address_reg_0_2] \
+  [get_bd_pins compactor_0/i_address_reg_0_2]
+  connect_bd_net -net coresight_decoder_o_atom_elements2  [get_bd_pins coresight_decoder/o_atom_elements2] \
+  [get_bd_pins compactor_0/i_atom_elements2]
+  connect_bd_net -net coresight_decoder_o_atom_nb2  [get_bd_pins coresight_decoder/o_atom_nb2] \
+  [get_bd_pins compactor_0/i_atom_nb2]
+  connect_bd_net -net coresight_decoder_o_exception_type2  [get_bd_pins coresight_decoder/o_exception_type2] \
+  [get_bd_pins compactor_0/i_exception_type2]
+  connect_bd_net -net coresight_decoder_o_atom_valid3  [get_bd_pins coresight_decoder/o_atom_valid3] \
+  [get_bd_pins compactor_0/i_atom_valid3]
+  connect_bd_net -net coresight_decoder_o_exception_valid3  [get_bd_pins coresight_decoder/o_exception_valid3] \
+  [get_bd_pins compactor_0/i_exception_valid3]
+  connect_bd_net -net coresight_decoder_o_address_valid3  [get_bd_pins coresight_decoder/o_address_valid3] \
+  [get_bd_pins compactor_0/i_address_valid3]
+  connect_bd_net -net coresight_decoder_o_address_reg_0_3  [get_bd_pins coresight_decoder/o_address_reg_0_3] \
+  [get_bd_pins compactor_0/i_address_reg_0_3]
+  connect_bd_net -net coresight_decoder_o_atom_elements3  [get_bd_pins coresight_decoder/o_atom_elements3] \
+  [get_bd_pins compactor_0/i_atom_elements3]
+  connect_bd_net -net coresight_decoder_o_atom_nb3  [get_bd_pins coresight_decoder/o_atom_nb3] \
+  [get_bd_pins compactor_0/i_atom_nb3]
+  connect_bd_net -net coresight_decoder_o_exception_type3  [get_bd_pins coresight_decoder/o_exception_type3] \
+  [get_bd_pins compactor_0/i_exception_type3]
+  connect_bd_net -net coresight_decoder_o_overflow_count  [get_bd_pins coresight_decoder/o_overflow_count] \
+  [get_bd_pins compactor_0/i_overflow_count]
   connect_bd_net -net ctrl_0_o_irq  [get_bd_pins ctrl_0/o_irq] \
   [get_bd_pins zynq_ultra_ps_pl/pl_ps_irq0]
   connect_bd_net -net ctrl_0_o_rank_base  [get_bd_pins ctrl_0/o_rank_base] \
@@ -1799,6 +1949,7 @@ Port;FD4A0000;FD4AFFFF;1|FPD;DPDMA;FD4C0000;FD4CFFFF;1|FPD;DDR_XMPU5_CFG;FD05000
   [get_bd_pins backend_0/aclk] \
   [get_bd_pins drain_0/aclk] \
   [get_bd_pins ctrl_0/aclk] \
+  [get_bd_pins compactor_0/aclk] \
   [get_bd_pins axi_smc_ddr/aclk]
   connect_bd_net -net zynq_ultra_ps_pl_pl_clk1  [get_bd_pins zynq_ultra_ps_pl/pl_clk1] \
   [get_bd_pins zynq_ultra_ps_pl/maxihpm0_lpd_aclk] \
