@@ -431,6 +431,11 @@ begin
         run_item(7, 7);
         check_reads("test18", 1, BASE + 256);
 
+        -- Test 19: a record written at MAX_ENTRIES + 7 is dropped, entry 7 unchanged
+        write_record(16 + 7, 1, 0);
+        run_item(7, 7);
+        check_slots("test19", H(7, 3, 6) & W(64, 69));
+
         report "backend_fetch_tb: done";
         done <= true;
         finish;
