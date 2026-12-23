@@ -12,8 +12,8 @@ use work.backend_pkg.all;
 -- Memories:
 --   records  per entry, the send count (31:26) and the word offset in .hbngannot
 --            (25:0), in UltraRAM; records j and j + 1 are read together, one per
---            port, the word count being the difference (i_annot_words after the
---            last entry)
+--            port, in two cycles (the UltraRAM's output register), the word count
+--            being the difference (i_annot_words after the last entry)
 --   cache    direct-mapped, ANNOT_LINES lines of 16 words (one 64-byte beat),
 --            indexed by word offset, filled one line at a time on a miss
 --
@@ -23,8 +23,8 @@ use work.backend_pkg.all;
 -- stop fetch after a failure slot.
 -- A reset command, served once fetch is idle or stopped, clears the cache.
 --
--- States: F_CLEAR (cache valid bits), F_IDLE, then per entry F_ENTRY F_RECORD
--- F_HEADER F_WORDS, F_MISS for each miss; F_FAIL then F_STOP.
+-- States: F_CLEAR (cache valid bits), F_IDLE, then per entry F_ENTRY F_READ
+-- F_RECORD F_HEADER F_WORDS, F_MISS for each miss; F_FAIL then F_STOP.
 --
 -- Ports:
 --   i_annot_base       address of .hbngannot, 64-byte aligned
@@ -102,11 +102,18 @@ architecture rtl of backend_fetch is
 
     -- Records
     type records_t is array (0 to 2 ** REC_BITS - 1) of std_logic_vector(31 downto 0);
-    signal records : records_t;
+    shared variable records : records_t;
     attribute ram_style : string;
-    attribute ram_style of records : signal is "ultra";
+    attribute ram_style of records : variable is "ultra";
+    attribute cascade_height : integer;
+    attribute cascade_height of records : variable is 4;  -- chains of 4: the read fits a cycle
 
+    -- The write port, registered (an in-range write, taken under reset too)
+    signal rec_we                 : std_logic := '0';
+    signal rec_waddr              : unsigned(REC_BITS - 1 downto 0);
+    signal rec_wdata              : std_logic_vector(31 downto 0);
     signal rec_addr_a, rec_addr_b : unsigned(REC_BITS - 1 downto 0);
+    signal rec_a_mem, rec_b_mem   : std_logic_vector(31 downto 0);  -- the memory's outputs
     signal rec_a, rec_b           : std_logic_vector(31 downto 0);  -- records j and j + 1
 
     -- Cache: a valid bit and the tag per line, the line's words
@@ -127,7 +134,8 @@ architecture rtl of backend_fetch is
     signal out_w   : word_t := (others => '0');          -- the word read last cycle
     signal out_ok  : std_logic := '0';                   -- tag_q and line_q hold out_w's line
 
-    type state_t is (F_CLEAR, F_IDLE, F_ENTRY, F_RECORD, F_HEADER, F_WORDS, F_MISS, F_FAIL, F_STOP);
+    type state_t is (F_CLEAR, F_IDLE, F_ENTRY, F_READ, F_RECORD,
+                     F_HEADER, F_WORDS, F_MISS, F_FAIL, F_STOP);
     signal state : state_t;
 
     signal reset_pending : std_logic;                    -- a reset command waits
@@ -180,27 +188,38 @@ begin
         report "backend_fetch: ANNOT_LINES must be a power of two, at least 2" severity failure;
 
     -- Records: port A takes the writes, ports A and B read j and j + 1
-    rec_addr_a <= record_addr(REC_BITS - 1 downto 0) when i_record_we = '1'
-                  else j(REC_BITS - 1 downto 0);
+    record_write : process(aclk)
+    begin
+        if rising_edge(aclk) then
+            rec_we <= '0';
+            if i_record_we = '1' and record_addr < MAX_ENTRIES then
+                rec_we <= '1';
+            end if;
+            rec_waddr <= record_addr(REC_BITS - 1 downto 0);
+            rec_wdata <= i_record_data;
+        end if;
+    end process;
+
+    rec_addr_a <= rec_waddr when rec_we = '1' else j(REC_BITS - 1 downto 0);
     rec_addr_b <= j_next(REC_BITS - 1 downto 0);
 
     record_a : process(aclk)
     begin
         if rising_edge(aclk) then
-            if i_record_we = '1' then
-                if record_addr < MAX_ENTRIES then
-                    records(to_integer(rec_addr_a)) <= i_record_data;
-                end if;
+            if rec_we = '1' then
+                records(to_integer(rec_addr_a)) := rec_wdata;
             else
-                rec_a <= records(to_integer(rec_addr_a));
+                rec_a_mem <= records(to_integer(rec_addr_a));
             end if;
+            rec_a <= rec_a_mem;
         end if;
     end process;
 
     record_b : process(aclk)
     begin
         if rising_edge(aclk) then
-            rec_b <= records(to_integer(rec_addr_b));
+            rec_b_mem <= records(to_integer(rec_addr_b));
+            rec_b     <= rec_b_mem;
         end if;
     end process;
 
@@ -324,8 +343,11 @@ begin
                     if j >= entries or j >= MAX_ENTRIES then
                         fail(FAIL_UNKNOWN);
                     else
-                        state <= F_RECORD;
+                        state <= F_READ;
                     end if;
+
+                when F_READ =>  -- the records' second cycle
+                    state <= F_RECORD;
 
                 when F_RECORD =>
                     start := unsigned(rec_a(25 downto 0));
