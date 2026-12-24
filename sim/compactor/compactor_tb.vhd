@@ -15,9 +15,10 @@ use std.textio.all;
 entity compactor_tb is
     generic (
         PREFIX       : string   := "compactor_xmllint";
-        -- Cycles from one frame to the next, at least 4. The capture has no timing, and below 16
-        -- the kernel's trace in it fills the slot queue, which then drops slots (LOST events).
-        FRAME_CYCLES : positive := 16
+        -- Cycles from one frame to the next, at least 4. The capture has no timing; below 12 its
+        -- tight loops (an atom and a one-byte address a branch) bring more entries than the
+        -- extractor takes, and the slot queue drops slots (LOST events).
+        FRAME_CYCLES : positive := 12
     );
 end entity;
 
@@ -65,7 +66,8 @@ architecture sim of compactor_tb is
     signal m_valid : std_logic;
     signal m_data  : word_t;
 
-    signal slots_dropped, atoms_outside, events, overflows, errors : std_logic_vector(31 downto 0);
+    signal slots_dropped, atoms_filtered, atoms_outside : std_logic_vector(31 downto 0);
+    signal events, overflows, errors : std_logic_vector(31 downto 0);
     signal queue_peak : std_logic_vector(15 downto 0);
 
     signal frames_done : boolean := false;
@@ -227,6 +229,7 @@ begin
             m_event_tready     => '1',
             o_slots_dropped    => slots_dropped,
             o_queue_peak       => queue_peak,
+            o_atoms_filtered   => atoms_filtered,
             o_atoms_outside    => atoms_outside,
             o_events           => events,
             o_overflows        => overflows,
@@ -308,12 +311,19 @@ begin
     end process;
 
     check : process
-        variable l    : line;
-        variable left : natural := 0;
+        variable l     : line;
+        variable left  : natural := 0;
+        variable quiet : natural := 0;
     begin
+        -- Done when no event came for 200 cycles after the last frame
         wait until frames_done;
-        for i in 1 to 200 loop
+        while quiet < 200 loop
             wait until falling_edge(aclk);
+            if m_valid = '1' then
+                quiet := 0;
+            else
+                quiet := quiet + 1;
+            end if;
         end loop;
 
         while not endfile(events_file) loop
@@ -332,7 +342,8 @@ begin
         assert id_errs = 0 report "demux ID errors" severity error;
 
         report "compactor_tb: " & integer'image(got) & " events, "
-               & integer'image(to_integer(unsigned(atoms_outside))) & " atoms outside, queue peak "
+               & integer'image(to_integer(unsigned(atoms_filtered))) & " atoms filtered, "
+               & integer'image(to_integer(unsigned(atoms_outside))) & " outside, queue peak "
                & integer'image(to_integer(unsigned(queue_peak)));
         report "compactor_tb: done";
         done <= true;
