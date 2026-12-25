@@ -7,9 +7,10 @@ use work.compactor_pkg.all;
 --
 -- Turns the ETM decoder's slots into drain events: the filter (compactor_filter) drops the slots
 -- outside the traced range that give no event, the slot queue (compactor_queue) keeps the rest,
--- up to 4 a cycle, and the extractor (compactor_extract) takes one a cycle.
+-- up to 4 a cycle, and the extractor (compactor_extract) takes one a cycle, through a register
+-- slice (compactor_slice).
 --
---   decoder slots --> compactor_filter --> compactor_queue --> compactor_extract --> m_event
+--   decoder slots --> filter --> queue --> slice --> extract --> m_event
 --
 -- Ports:
 --   i_enable               slots are taken while high; the position is forgotten when it rises
@@ -107,6 +108,11 @@ architecture rtl of compactor is
     signal entry_valid : std_logic;
     signal entry       : std_logic_vector(ENTRY_WIDTH - 1 downto 0);
     signal entry_ready : std_logic;
+
+    -- The queue's side of the slice
+    signal queue_valid : std_logic;
+    signal queue_entry : std_logic_vector(ENTRY_WIDTH - 1 downto 0);
+    signal queue_ready : std_logic;
 
 begin
 
@@ -215,11 +221,26 @@ begin
             i_atom_nb3         => f_atom_nb3,
             i_exception_type3  => f_exception_type3,
             i_overflow_count   => f_overflow_count,
-            m_valid            => entry_valid,
-            m_entry            => entry,
-            m_ready            => entry_ready,
+            m_valid            => queue_valid,
+            m_entry            => queue_entry,
+            m_ready            => queue_ready,
             o_slots_dropped    => o_slots_dropped,
             o_queue_peak       => o_queue_peak
+        );
+
+    slice : entity work.compactor_slice
+        generic map (
+            WIDTH => ENTRY_WIDTH
+        )
+        port map (
+            aclk    => aclk,
+            aresetn => aresetn,
+            s_valid => queue_valid,
+            s_entry => queue_entry,
+            s_ready => queue_ready,
+            m_valid => entry_valid,
+            m_entry => entry,
+            m_ready => entry_ready
         );
 
     extract : entity work.compactor_extract
