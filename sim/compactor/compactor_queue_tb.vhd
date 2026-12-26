@@ -7,10 +7,11 @@ use work.compactor_pkg.all;
 
 -- Slot queue testbench
 --
--- Directed checks of each entry kind against literal entries, then random traffic and reader
--- stalls that fill the queue, enable low, and a reset in the middle of traffic. A model of the
--- queue samples the DUT's inputs on each rising edge, writes them one edge later, and checks
--- m_valid and every entry taken. Inputs change on the falling clock edge.
+-- Directed checks of each entry kind and of the pairing of atoms with their target against
+-- literal entries, then random traffic and reader stalls that fill the queue, enable low, and a
+-- reset in the middle of traffic. A model of the queue samples the DUT's inputs on each rising
+-- edge, writes them one edge later, and checks m_valid and every entry taken. Inputs change on
+-- the falling clock edge.
 
 entity compactor_queue_tb is
 end entity;
@@ -52,10 +53,33 @@ architecture sim of compactor_queue_tb is
     signal losts     : natural := 0;  -- LOST entries taken
     signal grown     : natural := 0;  -- cycles a LOST entry grew in place
     signal held      : natural := 0;  -- entries in the queue
+    signal branches  : natural := 0;  -- BRANCH entries taken
+    signal rejoined  : natural := 0;  -- targets joined to the last entry of the cycle before
 
     function lost_entry(n : natural) return entry_t is
     begin
         return ENTRY_LOST & 69x"0" & std_logic_vector(to_unsigned(n, 24));
+    end function;
+
+    -- Whether an entry is atoms whose only E is the last
+    function waits(e : entry_t) return boolean is
+        variable n : natural;
+    begin
+        n := to_integer(unsigned(e(28 downto 24)));
+        if e(95 downto 93) /= ENTRY_ATOMS or n = 0 or n > 24 then
+            return false;
+        end if;
+        for i in 0 to n - 2 loop
+            if e(i) = '1' then
+                return false;
+            end if;
+        end loop;
+        return e(n - 1) = '1';
+    end function;
+
+    function branch(atoms, target : entry_t) return entry_t is
+    begin
+        return ENTRY_BRANCH & atoms(28 downto 0) & target(63 downto 0);
     end function;
 
 begin
@@ -90,6 +114,10 @@ begin
         variable tail     : natural;
         variable cyc      : entries_t(0 to 3);  -- sampled at the last edge
         variable cyc_n    : natural := 0;
+        variable cyc_s    : natural := 0;      -- the slots in them, for the LOST counts
+        variable gap      : boolean := false;  -- a cycle with enable low since the last write
+        variable pairs    : boolean;
+        variable new_n    : natural;
         variable dropping : boolean := false;
         variable lost_at  : natural := 0;
         variable lost_n   : natural := 0;
@@ -98,8 +126,8 @@ begin
     begin
         if rising_edge(aclk) then
             if aresetn = '0' then
-                head := 0; count := 0; cyc_n := 0; dropping := false;
-                lost_seen <= 0; losts <= 0; grown <= 0;
+                head := 0; count := 0; cyc_n := 0; cyc_s := 0; dropping := false; gap := false;
+                lost_seen <= 0; losts <= 0; grown <= 0; branches <= 0; rejoined <= 0;
             else
                 assert (m_valid = '1') = (count /= 0) report "queue: m_valid" severity error;
 
@@ -109,6 +137,9 @@ begin
                     assert m_entry = q(head)
                         report "queue: entry " & to_hstring(m_entry) & ", expected " & to_hstring(q(head))
                         severity error;
+                    if q(head)(95 downto 93) = ENTRY_BRANCH then
+                        branches <= branches + 1;
+                    end if;
                     if q(head)(95 downto 93) = ENTRY_LOST then
                         lost_seen <= lost_seen + to_integer(unsigned(q(head)(23 downto 0)));
                         losts     <= losts + 1;
@@ -116,22 +147,38 @@ begin
                     popped := 1;
                 end if;
 
-                -- The last edge's entries: written leaving one free, else counted in a LOST entry
-                tail := (head + count) mod DEPTH;
-                if count + cyc_n + 1 <= DEPTH then
-                    for j in 0 to cyc_n - 1 loop
-                        q((tail + j) mod DEPTH) := cyc(j);
+                -- The last edge's entries: the first joining the last entry still held if it is
+                -- its target, written leaving one free, else counted in a LOST entry
+                tail  := (head + count) mod DEPTH;
+                pairs := count - popped >= 1 and not gap and cyc_n > 0
+                         and waits(q((tail + DEPTH - 1) mod DEPTH))
+                         and cyc(0)(95 downto 93) = ENTRY_ADDRESS;
+                new_n := cyc_n;
+                if pairs then
+                    new_n := cyc_n - 1;
+                end if;
+                if count + new_n + 1 <= DEPTH then
+                    if pairs then
+                        q((tail + DEPTH - 1) mod DEPTH) := branch(q((tail + DEPTH - 1) mod DEPTH),
+                                                                  cyc(0));
+                        rejoined <= rejoined + 1;
+                    end if;
+                    for j in 0 to new_n - 1 loop
+                        q((tail + j) mod DEPTH) := cyc(cyc_n - new_n + j);
                     end loop;
-                    written  := cyc_n;
+                    written  := new_n;
                     dropping := false;
+                    if new_n > 0 then
+                        gap := false;
+                    end if;
                 elsif dropping then
-                    lost_n     := lost_n + cyc_n;
+                    lost_n     := lost_n + cyc_s;
                     q(lost_at) := lost_entry(lost_n);
                     written    := 0;
                     grown      <= grown + 1;
                 else
                     lost_at  := tail;
-                    lost_n   := cyc_n;
+                    lost_n   := cyc_s;
                     q(tail)  := lost_entry(lost_n);
                     written  := 1;
                     dropping := true;
@@ -139,26 +186,38 @@ begin
                 head  := (head + popped) mod DEPTH;
                 count := count + written - popped;
 
-                -- This edge's sample, the overflow first
+                -- This edge's sample, the overflow first, an address joining the atoms before it
                 cyc_n := 0;
+                cyc_s := 0;
                 if overflow /= "000" then
                     cyc(0) := ENTRY_OVERFLOW & 93x"0";
                     cyc_n  := 1;
+                    cyc_s  := 1;
                 end if;
                 for k in 0 to 3 loop
                     if atom_v(k) = '1' then
                         cyc(cyc_n) := ENTRY_ATOMS & 64x"0" & nb(k) & elems(k);
                         cyc_n := cyc_n + 1;
+                        cyc_s := cyc_s + 1;
                     elsif exc_v(k) = '1' then
                         cyc(cyc_n) := ENTRY_EXCEPTION & 88x"0" & exc_type(k);
                         cyc_n := cyc_n + 1;
+                        cyc_s := cyc_s + 1;
                     elsif addr_v(k) = '1' then
-                        cyc(cyc_n) := ENTRY_ADDRESS & 29x"0" & addr(k);
-                        cyc_n := cyc_n + 1;
+                        if cyc_n > 0 and waits(cyc(cyc_n - 1)) then
+                            cyc(cyc_n - 1) := branch(cyc(cyc_n - 1),
+                                                     ENTRY_ADDRESS & 29x"0" & addr(k));
+                        else
+                            cyc(cyc_n) := ENTRY_ADDRESS & 29x"0" & addr(k);
+                            cyc_n := cyc_n + 1;
+                        end if;
+                        cyc_s := cyc_s + 1;
                     end if;
                 end loop;
                 if enable = '0' then
                     cyc_n := 0;
+                    cyc_s := 0;
+                    gap   := true;
                 end if;
             end if;
             held <= count;
@@ -169,12 +228,15 @@ begin
         variable s1, s2 : positive := 7;
         variable r      : real;
         variable before : natural;
+        variable atom_k : boolean := false;  -- the last slot driven was atoms
 
         -- One random cycle of the decoder: each slot an atom, an exception or an address with
-        -- probability density, sometimes an overflow (then at most 3 other slots)
+        -- probability density, mostly an address after atoms, sometimes an overflow (then at
+        -- most 3 other slots)
         procedure drive(density : real) is
             variable used : natural := 0;
-            variable w    : real;
+            variable w, v : real;
+            variable n    : natural;
         begin
             atom_v <= (others => '0'); exc_v <= (others => '0'); addr_v <= (others => '0');
             overflow <= "000";
@@ -188,6 +250,10 @@ begin
                 if r < density and used < 4 then
                     used := used + 1;
                     uniform(s1, s2, w);
+                    if atom_k then
+                        w := 0.4 + w * 0.6;
+                    end if;
+                    atom_k := w < 0.5;
                     if w < 0.5 then
                         atom_v(k) <= '1';
                     elsif w < 0.6 then
@@ -201,8 +267,15 @@ begin
                 uniform(s1, s2, w);
                 addr(k)(63 downto 32) <= std_logic_vector(to_unsigned(integer(w * 2.0 ** 30), 32));
                 uniform(s1, s2, w);
+                uniform(s1, s2, v);
+                n := integer(w * 23.0) + 1;
                 elems(k)    <= std_logic_vector(to_unsigned(integer(w * 2.0 ** 23), 24));
-                nb(k)       <= std_logic_vector(to_unsigned(integer(w * 24.0) + 1, 5));
+                if v < 0.5 then
+                    -- Ending in their only E, as atoms before a target mostly are
+                    elems(k)        <= (others => '0');
+                    elems(k)(n - 1) <= '1';
+                end if;
+                nb(k)       <= std_logic_vector(to_unsigned(n, 5));
                 exc_type(k) <= std_logic_vector(to_unsigned(integer(w * 31.0), 5));
             end loop;
         end procedure;
@@ -257,6 +330,49 @@ begin
         take("000" & 29x"0" & x"0000000001000000", "an N in slot 3");
         assert m_valid = '0' report "1: empty" severity error;
 
+        -- 1b. Pairing: across an empty slot, into the cycle before; not after an exception, an
+        --     E before the last, an overflow or a cycle with enable low
+        atom_v(0) <= '1'; nb(0) <= "00011"; elems(0) <= x"000004";
+        addr_v(2) <= '1'; addr(2) <= x"0000AAAAAAAA0100";
+        atom_v(3) <= '1'; nb(3) <= "00001"; elems(3) <= x"000001";
+        wait until falling_edge(aclk);
+        idle;
+        addr_v(0) <= '1'; addr(0) <= x"0000AAAAAAAA0200";
+        exc_v(1) <= '1'; exc_type(1) <= "00011";
+        addr_v(2) <= '1'; addr(2) <= x"0000AAAAAAAA0300";
+        wait until falling_edge(aclk);
+        idle;
+        atom_v(0) <= '1'; nb(0) <= "00010"; elems(0) <= x"000003";
+        addr_v(1) <= '1'; addr(1) <= x"0000AAAAAAAA0400";
+        atom_v(3) <= '1'; nb(3) <= "00001"; elems(3) <= x"000001";
+        wait until falling_edge(aclk);
+        idle;
+        overflow <= "001";
+        addr_v(0) <= '1'; addr(0) <= x"0000AAAAAAAA0500";
+        atom_v(3) <= '1'; nb(3) <= "00001"; elems(3) <= x"000001";
+        wait until falling_edge(aclk);
+        idle;
+        enable <= '0';
+        wait until falling_edge(aclk);
+        enable <= '1';
+        addr_v(0) <= '1'; addr(0) <= x"0000AAAAAAAA0600";
+        wait until falling_edge(aclk);
+        idle;
+        wait until falling_edge(aclk);
+        wait until falling_edge(aclk);
+        take("101" & "00011" & x"000004" & x"0000AAAAAAAA0100", "1b: in the cycle");
+        take("101" & "00001" & x"000001" & x"0000AAAAAAAA0200", "1b: into the cycle before");
+        take("001" & 29x"0" & x"0000000000000003", "1b: exception");
+        take("010" & 29x"0" & x"0000AAAAAAAA0300", "1b: after the exception");
+        take("000" & 29x"0" & x"0000000002000003", "1b: an E before the last");
+        take("010" & 29x"0" & x"0000AAAAAAAA0400", "1b: after it");
+        take("000" & 29x"0" & x"0000000001000001", "1b: before the overflow");
+        take("011" & 93x"0", "1b: overflow");
+        take("010" & 29x"0" & x"0000AAAAAAAA0500", "1b: after the overflow");
+        take("000" & 29x"0" & x"0000000001000001", "1b: before enable low");
+        take("010" & 29x"0" & x"0000AAAAAAAA0600", "1b: after enable low");
+        assert m_valid = '0' report "1b: empty" severity error;
+
         -- 2. Light traffic, the reader mostly ready: nothing dropped
         for i in 1 to 1500 loop
             drive(0.08);
@@ -265,6 +381,18 @@ begin
             wait until falling_edge(aclk);
         end loop;
         assert unsigned(slots_dropped) = 0 report "2: dropped" severity error;
+
+        -- 2b. Medium traffic, the reader stalled half the time: entries wait, targets join them
+        for i in 1 to 3000 loop
+            drive(0.15);
+            uniform(s1, s2, r);
+            m_ready <= '1' when r < 0.5 else '0';
+            wait until falling_edge(aclk);
+        end loop;
+        assert branches > 150 and rejoined > 100
+            report "2b: " & integer'image(branches) & " BRANCH entries, "
+                & integer'image(rejoined) & " joined to the cycle before"
+            severity error;
 
         -- 3. Heavy traffic, the reader often stalled: LOST entries, some grown in place
         for i in 1 to 4000 loop
@@ -331,7 +459,8 @@ begin
             report "6: after traffic" severity error;
 
         report "compactor_queue_tb: done, " & integer'image(losts) & " LOST entries, "
-            & integer'image(grown) & " grown in place";
+            & integer'image(grown) & " grown in place, " & integer'image(branches) & " BRANCH, "
+            & integer'image(rejoined) & " joined to the cycle before";
         done <= true;
         wait;
     end process;

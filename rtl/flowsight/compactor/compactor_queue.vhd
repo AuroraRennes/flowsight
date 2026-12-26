@@ -11,6 +11,11 @@ use work.compactor_pkg.all;
 -- cycles with an overflow, up to 4 entries a cycle, and gives them one at a time, in order.
 -- An overflow goes before its cycle's slots.
 --
+-- Atoms whose only E is the last and the address right after them, their target, make one
+-- BRANCH entry: in the same cycle, or in the next one by rewriting the last entry written while
+-- it has not been taken. A cycle with enable low, an overflow or a LOST entry in between keeps
+-- them apart.
+--
 -- One entry stays free for a LOST entry: when a cycle's slots do not fit, they are dropped and
 -- counted in a LOST entry, written in the free one, whose count grows with each cycle dropped
 -- after it. The next cycle that fits is written after it.
@@ -85,9 +90,8 @@ architecture rtl of compactor_queue is
     subtype entry_t is std_logic_vector(ENTRY_WIDTH - 1 downto 0);
     type entries_t is array (0 to 3) of entry_t;
     type rows_t is array (0 to 3) of natural range 0 to ROWS - 1;
-    type places_t is array (0 to 3) of natural range 0 to 4;
 
-    -- The slot of a cycle as an entry, and whether the queue keeps it
+    -- The slot of a cycle as an entry
     function slot_entry(atom_valid, exception_valid : std_logic;
                         address  : std_logic_vector(63 downto 0);
                         elements : std_logic_vector(23 downto 0);
@@ -108,32 +112,29 @@ architecture rtl of compactor_queue is
         return e;
     end function;
 
-    -- Whether the queue keeps a slot, as 1 or 0
-    function kept(atom_valid, exception_valid, address_valid : std_logic) return natural is
+    -- Whether atoms have one E, the last
+    function last_e(nb : std_logic_vector(4 downto 0); elements : std_logic_vector(23 downto 0))
+        return boolean is
+        variable n : natural range 0 to 31;
+        variable e : boolean := false;
     begin
-        if atom_valid = '1' or exception_valid = '1' or address_valid = '1' then
-            return 1;
-        end if;
-        return 0;
+        n := to_integer(unsigned(nb));
+        for i in 0 to 23 loop
+            if i < n - 1 and elements(i) = '1' then
+                return false;
+            end if;
+            if i = n - 1 then
+                e := elements(i) = '1';
+            end if;
+        end loop;
+        return e;
     end function;
 
-    -- A cycle's entry j: the overflow, or the kept slot placed at j
-    function pick(j : natural; ovf : natural; keep, pos : places_t; slots : entries_t)
-        return entry_t is
-        variable e : entry_t := (others => '0');
+    -- Atoms (count and atoms, as an ATOMS entry's 28:0) and their target as a BRANCH entry
+    function branch_entry(atoms : std_logic_vector(28 downto 0);
+                          address : std_logic_vector(63 downto 0)) return entry_t is
     begin
-        if ovf = 1 and j = 0 then
-            e(95 downto 93) := ENTRY_OVERFLOW;
-        elsif keep(0) = 1 and pos(0) = j then
-            e := slots(0);
-        elsif keep(1) = 1 and pos(1) = j then
-            e := slots(1);
-        elsif keep(2) = 1 and pos(2) = j then
-            e := slots(2);
-        elsif keep(3) = 1 and pos(3) = j then
-            e := slots(3);
-        end if;
-        return e;
+        return ENTRY_BRANCH & atoms & address;
     end function;
 
     function lost_entry(n : unsigned(23 downto 0)) return entry_t is
@@ -144,9 +145,17 @@ architecture rtl of compactor_queue is
         return e;
     end function;
 
-    -- A cycle's entries, compacted
+    -- A cycle's entries, compacted and paired
     signal c_entries : entries_t;
     signal c_n       : natural range 0 to 4;
+    signal c_slots   : natural range 0 to 4;              -- the slots in them, for the drop count
+    signal c_last_e  : std_logic;                         -- the last entry is atoms ending in E
+    signal c_atoms   : std_logic_vector(28 downto 0);     -- its count and atoms
+    signal c_off     : std_logic;                         -- enable was low
+
+    -- The last entry written: atoms ending in E, waiting for their target
+    signal tail_e     : std_logic;
+    signal tail_atoms : std_logic_vector(28 downto 0);
 
     signal wr_ptr, rd_ptr : natural range 0 to DEPTH - 1;
     signal count          : natural range 0 to DEPTH;
@@ -161,7 +170,9 @@ architecture rtl of compactor_queue is
     signal wdata : entries_t;
     signal rdata : entries_t;
 
-    signal fits    : std_logic;  -- the cycle's entries fit, leaving one free
+    signal pairs   : std_logic;  -- the cycle's first entry is the target of the last written
+    signal new_n   : natural range 0 to 4;  -- the cycle's entries written after the pairing
+    signal fits    : std_logic;  -- they fit, leaving one free
     signal written : natural range 0 to 4;
     signal pop     : std_logic;
 
@@ -173,71 +184,98 @@ begin
     assert DEPTH >= 8 and 2 ** clog2(DEPTH) = DEPTH
         report "compactor_queue: DEPTH must be a power of 2, at least 8" severity failure;
 
-    -- 1. Compact the cycle's slots, the overflow first
+    -- 1. Compact the cycle's slots, the overflow first, an address joining the atoms before it
     compact : process(aclk)
-        variable slots : entries_t;
-        variable keep  : places_t;  -- 1 when the slot is kept
-        variable ovf   : natural range 0 to 1;
-        variable pos   : places_t;  -- each slot's place among the cycle's entries
-        variable n     : natural range 0 to 5;
+        type v4 is array (0 to 3) of std_logic;
+        type a64 is array (0 to 3) of std_logic_vector(63 downto 0);
+        type a24 is array (0 to 3) of std_logic_vector(23 downto 0);
+        type a5 is array (0 to 3) of std_logic_vector(4 downto 0);
+        variable av, xv, dv : v4;
+        variable addr       : a64;
+        variable elems      : a24;
+        variable nbs, excs  : a5;
+        variable e          : entries_t;
+        variable n, slots   : natural range 0 to 4;
+        variable waits      : boolean;  -- the last entry is atoms ending in E
+        variable atoms      : std_logic_vector(28 downto 0);
     begin
         if rising_edge(aclk) then
-            slots(0) := slot_entry(i_atom_valid0, i_exception_valid0, i_address_reg_0_0,
-                                   i_atom_elements0, i_atom_nb0, i_exception_type0);
-            slots(1) := slot_entry(i_atom_valid1, i_exception_valid1, i_address_reg_0_1,
-                                   i_atom_elements1, i_atom_nb1, i_exception_type1);
-            slots(2) := slot_entry(i_atom_valid2, i_exception_valid2, i_address_reg_0_2,
-                                   i_atom_elements2, i_atom_nb2, i_exception_type2);
-            slots(3) := slot_entry(i_atom_valid3, i_exception_valid3, i_address_reg_0_3,
-                                   i_atom_elements3, i_atom_nb3, i_exception_type3);
-            keep(0) := kept(i_atom_valid0, i_exception_valid0, i_address_valid0);
-            keep(1) := kept(i_atom_valid1, i_exception_valid1, i_address_valid1);
-            keep(2) := kept(i_atom_valid2, i_exception_valid2, i_address_valid2);
-            keep(3) := kept(i_atom_valid3, i_exception_valid3, i_address_valid3);
-            ovf := 0;
+            av    := (i_atom_valid0, i_atom_valid1, i_atom_valid2, i_atom_valid3);
+            xv    := (i_exception_valid0, i_exception_valid1, i_exception_valid2,
+                      i_exception_valid3);
+            dv    := (i_address_valid0, i_address_valid1, i_address_valid2, i_address_valid3);
+            addr  := (i_address_reg_0_0, i_address_reg_0_1, i_address_reg_0_2,
+                      i_address_reg_0_3);
+            elems := (i_atom_elements0, i_atom_elements1, i_atom_elements2, i_atom_elements3);
+            nbs   := (i_atom_nb0, i_atom_nb1, i_atom_nb2, i_atom_nb3);
+            excs  := (i_exception_type0, i_exception_type1, i_exception_type2,
+                      i_exception_type3);
+
+            e     := (others => (others => '0'));
+            n     := 0;
+            slots := 0;
+            waits := false;
+            atoms := (others => '0');
             if i_overflow_count /= "000" then
-                ovf := 1;
+                e(0)(95 downto 93) := ENTRY_OVERFLOW;
+                n     := 1;
+                slots := 1;
             end if;
-
-            -- After the overflow and the slots kept before it
-            pos(0) := ovf;
-            pos(1) := ovf + keep(0);
-            pos(2) := ovf + keep(0) + keep(1);
-            pos(3) := ovf + keep(0) + keep(1) + keep(2);
-
-            c_entries(0) <= pick(0, ovf, keep, pos, slots);
-            c_entries(1) <= pick(1, ovf, keep, pos, slots);
-            c_entries(2) <= pick(2, ovf, keep, pos, slots);
-            c_entries(3) <= pick(3, ovf, keep, pos, slots);
-
             -- The overflow packet takes a byte, so a cycle has at most 4 entries
-            n := pos(3) + keep(3);
-            if n > 4 then
-                n := 4;
+            for k in 0 to 3 loop
+                if (av(k) = '1' or xv(k) = '1' or dv(k) = '1') and slots < 4 then
+                    slots := slots + 1;
+                    if av(k) = '0' and xv(k) = '0' and waits then
+                        e(n - 1) := branch_entry(atoms, addr(k));
+                        waits := false;
+                    else
+                        e(n)  := slot_entry(av(k), xv(k), addr(k), elems(k), nbs(k), excs(k));
+                        n     := n + 1;
+                        waits := av(k) = '1' and last_e(nbs(k), elems(k));
+                        atoms := nbs(k) & elems(k);
+                    end if;
+                end if;
+            end loop;
+
+            c_entries <= e;
+            c_n       <= n;
+            c_slots   <= slots;
+            c_last_e  <= '0';
+            if waits then
+                c_last_e <= '1';
             end if;
+            c_atoms <= atoms;
+            c_off   <= not i_enable;
             if i_enable = '0' then
-                n := 0;
+                c_n     <= 0;
+                c_slots <= 0;
             end if;
-            c_n <= n;
 
             if aresetn = '0' then
-                c_n <= 0;
+                c_n     <= 0;
+                c_slots <= 0;
             end if;
         end if;
     end process;
 
-    -- 2. Write them, or count them in the LOST entry
-    fits    <= '1' when count + c_n + 1 <= DEPTH else '0';
-    written <= c_n when fits = '1' else 1 when dropping = '0' else 0;
-    pop     <= '1' when m_ready = '1' and count /= 0 else '0';
+    -- 2. Write them, the first joining the last entry written if it is its target, or count
+    --    them in the LOST entry
+    pop   <= '1' when m_ready = '1' and count /= 0 else '0';
+    pairs <= '1' when tail_e = '1' and c_n /= 0 and c_entries(0)(95 downto 93) = ENTRY_ADDRESS
+                      and count /= 0 and not (count = 1 and pop = '1') else '0';
+    new_n <= c_n - 1 when pairs = '1' else c_n;
 
-    lost_next <= to_unsigned(c_n, 24) when dropping = '0' else
-                 (others => '1') when lost_n + c_n < lost_n else
-                 lost_n + c_n;
+    fits    <= '1' when count + new_n + 1 <= DEPTH else '0';
+    written <= new_n when fits = '1' else 1 when dropping = '0' else 0;
 
-    ports : process(fits, dropping, c_n, c_entries, wr_ptr, lost_at, lost_next)
-        variable j   : natural range 0 to 3;
-        variable at  : natural range 0 to DEPTH - 1;
+    lost_next <= to_unsigned(c_slots, 24) when dropping = '0' else
+                 (others => '1') when lost_n + c_slots < lost_n else
+                 lost_n + c_slots;
+
+    ports : process(fits, pairs, dropping, c_n, c_entries, wr_ptr, lost_at, lost_next,
+                    tail_atoms)
+        variable j  : natural range 0 to 3;
+        variable at : natural range 0 to DEPTH - 1;
     begin
         we    <= (others => '0');
         waddr <= (others => 0);
@@ -246,10 +284,26 @@ begin
             for b in 0 to 3 loop
                 j  := (b - wr_ptr mod 4) mod 4;
                 at := (wr_ptr + j) mod DEPTH;
-                waddr(b) <= at / 4;
-                wdata(b) <= c_entries(j);
-                if j < c_n then
-                    we(b) <= '1';
+                if pairs = '1' then
+                    -- The bank of wr_ptr - 1 gets no new entry: one fewer is written
+                    if j = 3 then
+                        at       := (wr_ptr + DEPTH - 1) mod DEPTH;
+                        we(b)    <= '1';
+                        waddr(b) <= at / 4;
+                        wdata(b) <= branch_entry(tail_atoms, c_entries(0)(63 downto 0));
+                    else
+                        waddr(b) <= at / 4;
+                        wdata(b) <= c_entries(j + 1);
+                        if j + 1 < c_n then
+                            we(b) <= '1';
+                        end if;
+                    end if;
+                else
+                    waddr(b) <= at / 4;
+                    wdata(b) <= c_entries(j);
+                    if j < c_n then
+                        we(b) <= '1';
+                    end if;
                 end if;
             end loop;
         else
@@ -301,6 +355,16 @@ begin
                 peak <= to_unsigned(next_count, 16);
             end if;
 
+            -- The last entry written, if atoms waiting for their target
+            if fits = '0' or c_off = '1' then
+                tail_e <= '0';
+            elsif new_n /= 0 then
+                tail_e     <= c_last_e;
+                tail_atoms <= c_atoms;
+            elsif pairs = '1' then
+                tail_e <= '0';
+            end if;
+
             if fits = '1' then
                 dropping <= '0';
             else
@@ -309,10 +373,10 @@ begin
                 end if;
                 lost_n   <= lost_next;
                 dropping <= '1';
-                if dropped + c_n < dropped then
+                if dropped + c_slots < dropped then
                     dropped <= (others => '1');
                 else
-                    dropped <= dropped + c_n;
+                    dropped <= dropped + c_slots;
                 end if;
             end if;
 
@@ -320,6 +384,7 @@ begin
                 wr_ptr   <= 0;
                 rd_ptr   <= 0;
                 count    <= 0;
+                tail_e   <= '0';
                 dropping <= '0';
                 lost_at  <= 0;
                 lost_n   <= (others => '0');

@@ -7,8 +7,8 @@ use work.compactor_pkg.all;
 --
 -- Turns the ETM decoder's slots into drain events: the filter (compactor_filter) drops the slots
 -- outside the traced range that give no event, the slot queue (compactor_queue) keeps the rest,
--- up to 4 a cycle, and the extractor (compactor_extract) takes one a cycle, through a register
--- slice (compactor_slice).
+-- up to 4 a cycle, atoms ending in E and their target as one entry, and the extractor
+-- (compactor_extract) takes one a cycle, through a register slice (compactor_slice).
 --
 --   decoder slots --> filter --> queue --> slice --> extract --> m_event
 --
