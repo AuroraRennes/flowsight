@@ -55,7 +55,7 @@ architecture sim of compactor_queue_tb is
 
     function lost_entry(n : natural) return entry_t is
     begin
-        return ENTRY_LOST & 40x"0" & std_logic_vector(to_unsigned(n, 24));
+        return ENTRY_LOST & 69x"0" & std_logic_vector(to_unsigned(n, 24));
     end function;
 
 begin
@@ -109,7 +109,7 @@ begin
                     assert m_entry = q(head)
                         report "queue: entry " & to_hstring(m_entry) & ", expected " & to_hstring(q(head))
                         severity error;
-                    if q(head)(66 downto 64) = ENTRY_LOST then
+                    if q(head)(95 downto 93) = ENTRY_LOST then
                         lost_seen <= lost_seen + to_integer(unsigned(q(head)(23 downto 0)));
                         losts     <= losts + 1;
                     end if;
@@ -142,18 +142,18 @@ begin
                 -- This edge's sample, the overflow first
                 cyc_n := 0;
                 if overflow /= "000" then
-                    cyc(0) := ENTRY_OVERFLOW & 64x"0";
+                    cyc(0) := ENTRY_OVERFLOW & 93x"0";
                     cyc_n  := 1;
                 end if;
                 for k in 0 to 3 loop
                     if atom_v(k) = '1' then
-                        cyc(cyc_n) := ENTRY_ATOMS & 35x"0" & nb(k) & elems(k);
+                        cyc(cyc_n) := ENTRY_ATOMS & 64x"0" & nb(k) & elems(k);
                         cyc_n := cyc_n + 1;
                     elsif exc_v(k) = '1' then
-                        cyc(cyc_n) := ENTRY_EXCEPTION & 59x"0" & exc_type(k);
+                        cyc(cyc_n) := ENTRY_EXCEPTION & 88x"0" & exc_type(k);
                         cyc_n := cyc_n + 1;
                     elsif addr_v(k) = '1' then
-                        cyc(cyc_n) := ENTRY_ADDRESS & addr(k);
+                        cyc(cyc_n) := ENTRY_ADDRESS & 29x"0" & addr(k);
                         cyc_n := cyc_n + 1;
                     end if;
                 end loop;
@@ -247,14 +247,14 @@ begin
         idle;
         wait until falling_edge(aclk);
         wait until falling_edge(aclk);
-        take("000" & x"000000000500001A", "atoms in slot 2");
-        take("011" & x"0000000000000000", "overflow before its cycle");
-        take("001" & x"000000000000000E", "exception in slot 0");
-        take("010" & x"FFFF800080010C00", "address in slot 3");
-        take("010" & x"0000000000400010", "address in slot 0");
-        take("000" & x"0000000018FFFFFF", "24 atoms in slot 1");
-        take("001" & x"0000000000000003", "exception in slot 2");
-        take("000" & x"0000000001000000", "an N in slot 3");
+        take("000" & 29x"0" & x"000000000500001A", "atoms in slot 2");
+        take("011" & 29x"0" & x"0000000000000000", "overflow before its cycle");
+        take("001" & 29x"0" & x"000000000000000E", "exception in slot 0");
+        take("010" & 29x"0" & x"FFFF800080010C00", "address in slot 3");
+        take("010" & 29x"0" & x"0000000000400010", "address in slot 0");
+        take("000" & 29x"0" & x"0000000018FFFFFF", "24 atoms in slot 1");
+        take("001" & 29x"0" & x"0000000000000003", "exception in slot 2");
+        take("000" & 29x"0" & x"0000000001000000", "an N in slot 3");
         assert m_valid = '0' report "1: empty" severity error;
 
         -- 2. Light traffic, the reader mostly ready: nothing dropped

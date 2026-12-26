@@ -95,14 +95,14 @@ architecture rtl of compactor_queue is
         variable e : entry_t := (others => '0');
     begin
         if atom_valid = '1' then
-            e(66 downto 64) := ENTRY_ATOMS;
+            e(95 downto 93) := ENTRY_ATOMS;
             e(28 downto 24) := nb;
             e(23 downto 0)  := elements;
         elsif exception_valid = '1' then
-            e(66 downto 64) := ENTRY_EXCEPTION;
+            e(95 downto 93) := ENTRY_EXCEPTION;
             e(4 downto 0)   := exc;
         else
-            e(66 downto 64) := ENTRY_ADDRESS;
+            e(95 downto 93) := ENTRY_ADDRESS;
             e(63 downto 0)  := address;
         end if;
         return e;
@@ -123,7 +123,7 @@ architecture rtl of compactor_queue is
         variable e : entry_t := (others => '0');
     begin
         if ovf = 1 and j = 0 then
-            e(66 downto 64) := ENTRY_OVERFLOW;
+            e(95 downto 93) := ENTRY_OVERFLOW;
         elsif keep(0) = 1 and pos(0) = j then
             e := slots(0);
         elsif keep(1) = 1 and pos(1) = j then
@@ -139,7 +139,7 @@ architecture rtl of compactor_queue is
     function lost_entry(n : unsigned(23 downto 0)) return entry_t is
         variable e : entry_t := (others => '0');
     begin
-        e(66 downto 64) := ENTRY_LOST;
+        e(95 downto 93) := ENTRY_LOST;
         e(23 downto 0)  := std_logic_vector(n);
         return e;
     end function;

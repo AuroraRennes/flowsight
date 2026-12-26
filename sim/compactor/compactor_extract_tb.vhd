@@ -10,8 +10,10 @@ use work.compactor_pkg.all;
 --
 -- Directed cases from short traces of an A53 traced in [LOW, HIGH), as entries, each against
 -- the literal events it gives. Every case runs once with both streams always ready, then once
--- with gaps on the entries and stalls on the events; enable is pulsed before each case so it
--- starts with the position unknown. Then the counters, and a reset with an event held.
+-- with gaps on the entries and stalls on the events, then both again with the queue's pairing:
+-- atoms whose only E is the last and the address after them as one BRANCH entry, for the same
+-- events. Enable is pulsed before each case so it starts with the position unknown. Then the
+-- counters, and a reset with an event held.
 
 entity compactor_extract_tb is
 end entity;
@@ -50,6 +52,7 @@ architecture sim of compactor_extract_tb is
     -- The case: its entries and the events expected
     signal tnum     : natural := 0;
     signal mode     : natural := 0;  -- 0 always ready, 1 gaps and stalls, 2 events blocked
+    signal paired   : boolean := false;
     signal ins      : entries_t(0 to 15);
     signal ins_n    : natural := 0;
     signal exp      : events_t(0 to 15);
@@ -72,23 +75,39 @@ architecture sim of compactor_extract_tb is
                 bits(i) := '1';
             end if;
         end loop;
-        return ENTRY_ATOMS & 35x"0" & std_logic_vector(to_unsigned(s'length, 5)) & bits;
+        return ENTRY_ATOMS & 64x"0" & std_logic_vector(to_unsigned(s'length, 5)) & bits;
     end function;
 
     function exception(t : natural) return entry_t is
     begin
-        return ENTRY_EXCEPTION & 59x"0" & std_logic_vector(to_unsigned(t, 5));
+        return ENTRY_EXCEPTION & 88x"0" & std_logic_vector(to_unsigned(t, 5));
     end function;
 
     function address(a : std_logic_vector(63 downto 0)) return entry_t is
     begin
-        return ENTRY_ADDRESS & a;
+        return ENTRY_ADDRESS & 29x"0" & a;
     end function;
 
     -- An address in the range
     function at(offset : natural) return entry_t is
     begin
-        return ENTRY_ADDRESS & std_logic_vector(unsigned(LOW) + offset);
+        return ENTRY_ADDRESS & 29x"0" & std_logic_vector(unsigned(LOW) + offset);
+    end function;
+
+    -- Whether an entry is atoms whose only E is the last
+    function waits(e : entry_t) return boolean is
+        variable n : natural;
+    begin
+        n := to_integer(unsigned(e(28 downto 24)));
+        if e(95 downto 93) /= ENTRY_ATOMS or n = 0 then
+            return false;
+        end if;
+        for i in 0 to n - 2 loop
+            if e(i) = '1' then
+                return false;
+            end if;
+        end loop;
+        return e(n - 1) = '1';
     end function;
 
     function branch(s : string; target : std_logic_vector(31 downto 0)) return event_t is
@@ -196,15 +215,27 @@ begin
 
     stimulus : process
 
+        -- Loads a case, its atoms and their target paired when paired
         procedure load(i : entries_t; e : events_t) is
+            variable n    : natural := 0;
+            variable cur  : entry_t;
+            variable last : entry_t;
         begin
             for k in 0 to i'length - 1 loop
-                ins(k) <= i(i'low + k);
+                cur := i(i'low + k);
+                if paired and n > 0 and waits(last) and cur(95 downto 93) = ENTRY_ADDRESS then
+                    last := ENTRY_BRANCH & last(28 downto 0) & cur(63 downto 0);
+                    ins(n - 1) <= last;
+                else
+                    ins(n) <= cur;
+                    last   := cur;
+                    n      := n + 1;
+                end if;
             end loop;
             for k in 0 to e'length - 1 loop
                 exp(k) <= e(e'low + k);
             end loop;
-            ins_n <= i'length;
+            ins_n <= n;
             exp_n <= e'length;
         end procedure;
 
@@ -235,8 +266,10 @@ begin
         wait until falling_edge(aclk);
         aresetn <= '1';
 
-        for round in 0 to 1 loop
-            mode <= round;
+        for round in 0 to 3 loop
+            mode   <= round mod 2;
+            paired <= round >= 2;
+            wait until falling_edge(aclk);
 
             -- 1. Atoms ending in E take the next address as target
             load((at(16#DB00#), atoms("NNE"), at(16#D9E0#), atoms("NN"), atoms("E"), at(16#D5A8#)),
@@ -305,12 +338,12 @@ begin
             trace_high <= HIGH;
 
             -- 10. An overflow forgets where execution is (3 atoms)
-            load((at(0), atoms("E"), (ENTRY_OVERFLOW & 64x"0"), atoms("NNE"), at(16#40#)),
+            load((at(0), atoms("E"), (ENTRY_OVERFLOW & 93x"0"), atoms("NNE"), at(16#40#)),
                  (branch("", x"00000000"), KIND_OVERFLOW & 61x"0", branch("", x"00000040")));
             run(10, true);
 
             -- 11. So do the slots the queue dropped (1 atom)
-            load((at(0), (ENTRY_LOST & 40x"0" & x"0003E8"), atoms("N"), at(8)),
+            load((at(0), (ENTRY_LOST & 69x"0" & x"0003E8"), atoms("N"), at(8)),
                  (branch("", x"00000000"), KIND_LOST & 5x"0" & x"0003E8" & x"00000000",
                   branch("", x"00000008")));
             run(11, true);
@@ -340,35 +373,50 @@ begin
             run(15, false);
             load((0 => atoms("N")), NONE);
             run(15, true);
+
+            -- 16. Atoms ending in E while others wait for their target, theirs in the range, then
+            --     outside it, where the position is unknown and gives nothing (4 atoms)
+            load((at(0), atoms("E"), atoms("NE"), at(16#20#)),
+                 (branch("", x"00000000"), error_event(2), branch("", x"00000020")));
+            run(16, true);
+            load((at(0), atoms("E"), atoms("NE"), address(x"0000FFFFF7FD4CE8"), at(16#24#)),
+                 (branch("", x"00000000"), error_event(2), branch("", x"00000024")));
+            run(16, true);
+
+            -- 17. Atoms ending in E while an exception waits for its address
+            load((at(0), exception(3), atoms("E"), at(16#30#)),
+                 (branch("", x"00000000"), branch("E", x"00000030"),
+                  exception_event(3, x"00000030")));
+            run(17, true);
         end loop;
 
-        -- 16. The counters: 12 atoms dropped a round
-        assert to_integer(unsigned(atoms_outside)) = 24
-            report "16: atoms outside " & integer'image(to_integer(unsigned(atoms_outside)))
+        -- 18. The counters: 16 atoms dropped a round
+        assert to_integer(unsigned(atoms_outside)) = 64
+            report "18: atoms outside " & integer'image(to_integer(unsigned(atoms_outside)))
             severity error;
         assert to_integer(unsigned(events)) = got and to_integer(unsigned(overflows)) = got_ovf
-               and to_integer(unsigned(errors)) = got_err and got_ovf = 2 and got_err = 14
-            report "16: events " & integer'image(to_integer(unsigned(events))) & "/"
+               and to_integer(unsigned(errors)) = got_err and got_ovf = 4 and got_err = 36
+            report "18: events " & integer'image(to_integer(unsigned(events))) & "/"
                 & integer'image(got) & ", overflows " & integer'image(got_ovf) & ", errors "
                 & integer'image(got_err)
             severity error;
 
-        -- 17. A reset drops the event held and the position, and clears the counters
+        -- 19. A reset drops the event held and the position, and clears the counters
         mode <= 2;
         load((0 => at(0)), NONE);
-        run(17, true);
-        assert m_valid = '1' and m_data = branch("", x"00000000") report "17: held" severity error;
+        run(19, true);
+        assert m_valid = '1' and m_data = branch("", x"00000000") report "19: held" severity error;
         aresetn <= '0';
         wait until falling_edge(aclk);
         aresetn <= '1';
         wait for 1 ns;
         assert m_valid = '0' and unsigned(atoms_outside) = 0 and unsigned(events) = 0
                and unsigned(overflows) = 0 and unsigned(errors) = 0
-            report "17: after reset" severity error;
+            report "19: after reset" severity error;
         mode <= 0;
         load((atoms("N"), at(4)), (0 => branch("", x"00000004")));
-        run(17, false);
-        assert to_integer(unsigned(atoms_outside)) = 1 report "17: atoms outside" severity error;
+        run(19, false);
+        assert to_integer(unsigned(atoms_outside)) = 1 report "19: atoms outside" severity error;
 
         report "compactor_extract_tb: done";
         done <= true;
